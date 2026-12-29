@@ -1,46 +1,21 @@
-# Use an official Node.js runtime as the base image
-FROM node:18.20.3-bullseye
-
-# Install Nginx
-RUN apt-get update && apt-get install -y nginx certbot python3-certbot-dns-cloudflare
-
-# Create directory for Nginx configuration files
-RUN mkdir -p /etc/nginx/conf.d/
-
-# Create directory for Let's Encrypt certificates
-RUN mkdir -p /etc/letsencrypt/
-
-# Make sure Nginx has the right permissions to run
-RUN chown -R www-data:www-data /var/lib/nginx
-
-# Create app directory
+FROM node:24-bookworm AS build
 WORKDIR /app
-
-# Bundle app source
-COPY . .
-
-# Install backend dependencies
-RUN yarn install
-
-# Install frontend dependencies and build frontend
-WORKDIR /app/frontend
-RUN yarn install && yarn build
-
-# Build backend
-WORKDIR /app
+COPY package.json yarn.lock ./
+COPY frontend/package.json frontend/yarn.lock ./frontend/
+RUN yarn install --frozen-lockfile && yarn --cwd frontend install --frozen-lockfile
+COPY src ./src
+COPY tsconfig.json ./
+COPY frontend ./frontend
 RUN yarn build
 
-# Expose port 8080 & 443
-EXPOSE 8080 443
-
-# Remove the default Nginx configuration file
-RUN rm /etc/nginx/sites-enabled/default
-
-# Copy a custom Nginx configuration file
+FROM node:24-bookworm
+RUN apt-get update && apt-get install -y nginx certbot python3-certbot-dns-cloudflare && \
+    rm /etc/nginx/sites-enabled/default && mkdir -p /etc/nginx/conf.d /etc/letsencrypt /app/data
+WORKDIR /app
+COPY package.json yarn.lock ./
+RUN yarn install --production --frozen-lockfile
+COPY --from=build /app/dist ./dist
 COPY nginx.conf /etc/nginx/nginx.conf
-
-
-
-
-# Start Node.js app
-CMD ["node", "dist/index.js"]
+ENV BIND_HOST=0.0.0.0
+EXPOSE 8080 443
+CMD ["node","dist/index.js"]

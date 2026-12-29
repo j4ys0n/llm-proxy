@@ -1,4 +1,4 @@
-import { exec } from 'child_process'
+import { exec, execFile } from 'child_process'
 import { readFile, writeFile } from 'fs-extra'
 import { join } from 'path'
 import { promisify } from 'util'
@@ -38,7 +38,7 @@ export class NginxManager {
       log('info', message)
     } catch (error) {
       log('error', 'Failed to start Nginx:', error)
-      message = error != null ? (error as any).message ?? 'Error' : 'Unknown error'
+      message = error != null ? ((error as any).message ?? 'Error') : 'Unknown error'
     }
     return { success, message }
   }
@@ -53,7 +53,7 @@ export class NginxManager {
       log('info', message)
     } catch (error) {
       log('error', 'Failed to reload Nginx.', error)
-      message = error != null ? (error as any).message ?? 'Error' : 'Unknown error'
+      message = error != null ? ((error as any).message ?? 'Error') : 'Unknown error'
     }
     return { success, message }
   }
@@ -63,11 +63,14 @@ export class NginxManager {
   }
 
   async writeDefaultTemplate(domain: string, cidrGroups: string[]): Promise<NginxResponse> {
+    if (
+      !/^[a-z0-9.-]+$/i.test(domain) ||
+      cidrGroups.some((g) => typeof g !== 'string' || !/^[a-f0-9:.]+(\/\d+)?$/i.test(g))
+    )
+      return { success: false, message: 'Invalid domain or CIDR' }
     const templateContent = await readFile(CONFIG_TEMPLATE_PATH, 'utf-8')
     const allowedIPs = cidrGroups.map((g) => `    allow ${g};\n`).reduce((acc, curr) => acc + curr, '')
-    const content = templateContent
-    .replace(/{{domainName}}/g, domain)
-    .replace(/{{allowedIPs}}/g, allowedIPs)
+    const content = templateContent.replace(/{{domainName}}/g, domain).replace(/{{allowedIPs}}/g, allowedIPs)
     return this.putFile(this.configPath, content)
   }
 
@@ -90,7 +93,7 @@ export class NginxManager {
       await this.reload()
     } catch (error) {
       log('error', `Failed to update Nginx configuration. ${path}`, error)
-      message = error != null ? (error as any).message ?? 'Error' : 'Unknown error'
+      message = error != null ? ((error as any).message ?? 'Error') : 'Unknown error'
     }
     return { success, message }
   }
@@ -104,28 +107,27 @@ export class NginxManager {
       success = true
     } catch (error) {
       log('error', `Failed to read configuration file. ${path}`, error)
-      message = error != null ? (error as any).message ?? 'Error' : 'Unknown error'
+      message = error != null ? ((error as any).message ?? 'Error') : 'Unknown error'
     }
     return { success, config, message }
   }
 
   async obtainCertificates(domains: string[] = [], cloudflare?: boolean): Promise<NginxResponse> {
-    const domainArgs = domains.map((domain) => `-d ${domain}`).join(' ')
+    if (!domains.length || domains.some((d) => typeof d !== 'string' || !/^(\*\.)?[a-z0-9.-]+$/i.test(d)))
+      return { success: false, message: 'Invalid domain list' }
     let message: string | undefined
     let success = false
-    const cloudflareFlags = cloudflare
-      ? ' --dns-cloudflare --dns-cloudflare-credentials /opt/cloudflare/credentials'
-      : ''
-    const command = `certbot certonly -n --email email@email.com --agree-tos${cloudflareFlags} ${domainArgs} --preferred-challenges dns-01`
+    const args = ['certonly', '-n', '--email', process.env.CERTBOT_EMAIL || 'email@email.com', '--agree-tos']
+    if (cloudflare) args.push('--dns-cloudflare', '--dns-cloudflare-credentials', '/opt/cloudflare/credentials')
+    for (const domain of domains) args.push('-d', domain)
     try {
-      await execAsync(command)
+      await promisify(execFile)('certbot', [...args, '--preferred-challenges', 'dns-01'])
       message = 'Certificates obtained successfully.'
       success = true
       log('info', message)
     } catch (error) {
       log('error', 'Failed to obtain certificates.', error)
-      message = error != null ? (error as any).message ?? 'Error' : 'Unknown error'
-      message = `command: ${command}\n${message}`
+      message = error != null ? ((error as any).message ?? 'Error') : 'Unknown error'
     }
     return { success, message }
   }
@@ -141,8 +143,7 @@ export class NginxManager {
       log('info', message)
     } catch (error) {
       log('error', 'Failed to renew certificates.', error)
-      message = error != null ? (error as any).message ?? 'Error' : 'Unknown error'
-      message = `command: ${command}\n${message}`
+      message = error != null ? ((error as any).message ?? 'Error') : 'Unknown error'
     }
     return { success, message }
   }

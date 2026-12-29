@@ -1,0 +1,209 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { mkdtempSync, rmSync, readFileSync, readdirSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
+const { createServer } = require('node:http')
+const { spawnSync } = require('node:child_process')
+const { createApp } = require('../dist/app')
+const { Meter } = require('../dist/usage')
+const { openStore, lookup, addKey, generateKey } = require('../dist/store')
+const { randomBytes } = require('node:crypto')
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+async function listen(t, server) {
+  await new Promise((resolve, reject) => server.on('error', reject).listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return 'http://127.0.0.1:' + server.address().port
+}
+
+test('no default admin login', () => {
+  assert.throws(() => createApp({}), /AUTH_PASSWORD/)
+  assert.throws(() => createApp({ AUTH_USERNAME: 'admin', AUTH_PASSWORD: 'secure_password' }))
+})
+test('file persistence, unique hashes and expiration', (t) => {
+  const dir = temp(t)
+  const db = openStore(dir)
+  const key = generateKey()
+  const id = addKey(db, key, { username: 'test' })
+  assert.throws(() => addKey(db, key, { username: 'test' }))
+  assert.throws(() => addKey(db, generateKey(), { username: '  ' }))
+  assert.throws(() => addKey(db, generateKey(), { username: 'a', rpm: -1 }))
+  assert.throws(() => addKey(db, generateKey(), { username: 'a', expires: Date.now() - 1 }))
+  db.close()
+  const again = openStore(dir)
+  assert.equal(lookup(again, key).id, id)
+  again.prepare('UPDATE keys SET expires=1').run()
+  assert.equal(lookup(again, key), undefined)
+  again.close()
+  assert(!readFileSync(join(dir, 'gateway.sqlite')).includes(key))
+})
+test('fragmented SSE with usage and missing usage', () => {
+  const m = new Meter(true)
+  for (const byte of Buffer.from(
+    'data: {"response":{"usage":{"input_tokens":7,"output_tokens":3}}}\r\n\r\ndata: [DONE]\n'
+  ))
+    m.write(Buffer.from([byte]))
+  assert.equal(m.input, 7)
+  assert.equal(m.output, 3)
+  assert.equal(new Meter(false).input, null)
+})
+
+test('admin, import, routing, billing and live revocation', async (t) => {
+  const dir = temp(t)
+  let headers, path
+  const upstream = await listen(
+    t,
+    createServer((req, res) => {
+      headers = req.headers
+      path = req.url
+      res.setHeader('Content-Type', 'application/json')
+      if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'alpha' }, { id: 'beta' }] }))
+      if (req.url.endsWith('error')) {
+        res.statusCode = 429
+        return res.end('private')
+      }
+      if (req.url.endsWith('stream')) {
+        res.setHeader('Content-Type', 'text/event-stream')
+        return res.end('data: {"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\ndata: [DONE]\n\n')
+      }
+      res.end('{"usage":{"prompt_tokens":10,"completion_tokens":4}}')
+    })
+  )
+  const password = randomBytes(20).toString('hex')
+  const settings = {
+    AUTH_USERNAME: 'operator',
+    AUTH_PASSWORD: password,
+    DATA_DIR: dir,
+    COOKIE_SECURE: 'false',
+    TARGET_URLS: upstream + '/custom'
+  }
+  const { app, refresh, db } = createApp(settings)
+  t.after(() => db.close())
+  await refresh()
+  const base = await listen(t, createServer(app))
+  let cookie = ''
+  async function call(url, status, body, token, method = body ? 'POST' : 'GET') {
+    const r = await fetch(base + url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Gateway-Admin': '1',
+        cookie,
+        ...(token ? { Authorization: 'Bearer ' + token } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined
+    })
+    assert.equal(r.status, status, url)
+    if (r.headers.has('set-cookie')) cookie = r.headers.get('set-cookie').split(';')[0]
+    return r.headers.get('content-type')?.includes('application/json') ? r.json() : r.text()
+  }
+  const legacy = 'eyJhbGciOiJIUzI1NiJ9.eyJ1c2VybmFtZSI6InRlc3QifQ.' + randomBytes(32).toString('base64url')
+  await call('/v1/models', 401, null, legacy)
+  const result = spawnSync(process.execPath, ['dist/import-key.js', 'old'], { env: { DATA_DIR: dir }, input: legacy })
+  assert.equal(result.status, 0)
+  assert(!result.stdout.includes(legacy))
+  await call('/v1/models', 200, null, legacy)
+  await call('/v1/models', 401, null, legacy + 'x')
+  await call('/api/keys', 401, null, legacy)
+  await call('/auth/token', 404, {})
+  await call('/auth/login', 401, { username: 'operator', password: 'wrong' })
+  await call('/auth/login', 200, { username: 'operator', password })
+  await call('/v1/models', 401)
+  const { id, key } = await call('/api/keys', 201, { username: 'alice', models: ['alpha'] })
+  const second = await call('/api/keys', 201, { username: 'alice', rpm: 1 })
+  assert(!JSON.stringify(await call('/api/keys', 200)).includes(key))
+  await call('/v1/models', 200, null, second.key)
+  await call('/v1/models', 429, null, second.key)
+  assert.equal((await call('/v1/models', 200, null, key)).data.length, 1)
+  await call('/v1/chat/completions', 403, { model: 'beta' }, key)
+  await call('/v1/chat/completions', 200, { model: 'alpha' }, legacy)
+  assert.equal(path, '/custom/chat/completions')
+  assert(!headers.authorization && !headers.cookie)
+  const secret = randomBytes(24).toString('hex')
+  await call('/api/providers', 204, { base: upstream, secret })
+  const data = await call('/api/providers', 200)
+  assert(!JSON.stringify(data).includes(secret))
+  const p = data.providers[1]
+  await call('/api/providers/' + p.id + '/test', 200, {})
+  await call('/api/providers', 400, { id: p.id, base: upstream + '/other' })
+  await call('/api/routes', 204, { model: 'alpha', provider: p.base, input: 1, output: 2 })
+  await call('/api/providers/' + p.id, 409, null, null, 'DELETE')
+  await call('/v1/chat/completions', 200, { model: 'alpha' }, key)
+  assert.equal(path, '/v1/chat/completions')
+  assert.equal(headers.authorization, 'Bearer ' + secret)
+  assert(!headers.cookie)
+  assert.match(await call('/v1/stream', 200, { model: 'alpha', stream: true }, key), /DONE/)
+  await call('/v1/error', 429, { model: 'alpha' }, key)
+  const { summary } = await call('/api/analytics?id=' + id, 200)
+  assert.equal(summary[0].requests, 3)
+  assert.equal(summary[0].errors, 1)
+  assert.equal(summary[0].input, 20)
+  assert.equal(summary[0].cost, 0.000036)
+  await call('/api/analytics?days=-1', 400)
+  await call('/api/providers', 204, { id: p.id, base: p.base, secret: 'replacement' })
+  await call('/v1/chat/completions', 200, { model: 'alpha' }, key)
+  assert.equal(headers.authorization, 'Bearer replacement')
+  await call('/api/providers', 204, { id: p.id, base: upstream + '/moved', clear: true })
+  await call('/v1/chat/completions', 200, { model: 'alpha' }, key)
+  assert.equal(path, '/moved/chat/completions')
+  assert(!headers.authorization)
+  await call('/api/providers', 204, { id: p.id, base: upstream + '/moved', enabled: false })
+  await call('/v1/chat/completions', 503, { model: 'alpha' }, key)
+  await call('/api/keys/' + id, 204, null, null, 'DELETE')
+  await call('/v1/models', 401, null, key)
+  await call('/api/routes', 204, { model: 'alpha', remove: true })
+  await call('/api/providers/' + data.providers[0].id, 204, null, null, 'DELETE')
+  const session = cookie
+  await call('/auth/logout', 204, {})
+  cookie = session
+  await call('/api/keys', 401)
+  const restart = createApp(settings)
+  assert.equal(restart.db.prepare('SELECT count(*) n FROM providers').get().n, 1)
+  restart.db.close()
+  for (const file of readdirSync(dir)) assert(!readFileSync(join(dir, file)).includes(secret))
+})
+
+test('the entrypoint reads mounted credentials before registering auth', async (t) => {
+  const dir = temp(t)
+  const { writeFileSync } = require('node:fs')
+  const { spawn } = require('node:child_process')
+  const { once } = require('node:events')
+  const password = randomBytes(24).toString('hex')
+  writeFileSync(
+    join(dir, '.env'),
+    ['AUTH_USERNAME=mounted', 'AUTH_PASSWORD=' + password, 'START_NGINX=false', 'PORT=0'].join('\n')
+  )
+  const child = spawn(process.execPath, [require.resolve('../dist/index')], {
+    cwd: dir,
+    env: {},
+    stdio: ['ignore', 'pipe', 'inherit']
+  })
+  t.after(() => child.kill())
+  const output = await Promise.race([
+    once(child.stdout, 'data'),
+    once(child, 'exit').then(() => {
+      throw Error('startup failed')
+    })
+  ])
+  const port = String(output[0]).match(/port (\d+)/)[1]
+  const base = 'http://127.0.0.1:' + port
+  const login = await fetch(base + '/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Gateway-Admin': '1' },
+    body: JSON.stringify({ username: 'mounted', password })
+  })
+  assert.equal(login.status, 200)
+  const cookie = login.headers.get('set-cookie')
+  assert.match(cookie, /HttpOnly/)
+  assert.match(cookie, /Secure/)
+  assert.match(cookie, /SameSite=Strict/)
+  assert.equal((await fetch(base + '/api/keys', { headers: { cookie } })).status, 403)
+})

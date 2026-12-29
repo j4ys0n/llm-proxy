@@ -45,3 +45,9 @@ jest.config.js
 .editorconfig
 .prettierrc
 .eslintrc*
+
+data/
+certs/
+cloudflare_credentials
+nginx/
+frontend/dist/
