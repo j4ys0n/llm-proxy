@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+if [[ $# -ne 1 ]]; then
+  echo 'Usage: bash scripts/import-key "owner or label"' >&2
+  exit 1
+fi
+IFS= read -r -s -p 'Existing gateway key (hidden): ' gateway_key </dev/tty
+echo >&2
+printf '%s' "$gateway_key" | docker compose run --rm -T --no-deps llmp node dist/import-key.js "$1"
+unset gateway_key

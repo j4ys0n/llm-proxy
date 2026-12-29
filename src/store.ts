@@ -1,0 +1,93 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+
+export const digest = (key: string) => createHash('sha256').update(key).digest('hex')
+export const generateKey = () => 'sk-' + randomBytes(32).toString('hex')
+export interface Key {
+  id: string
+  username: string
+  models: string[]
+  rpm: number
+  expires: number | null
+}
+
+export function openStore(dir = process.env.DATA_DIR || './data') {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const db = new DatabaseSync(join(dir, 'gateway.sqlite'))
+  db.exec(`
+    PRAGMA busy_timeout=5000;
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS keys (
+      id TEXT PRIMARY KEY, username TEXT NOT NULL, hash TEXT UNIQUE NOT NULL,
+      created INTEGER, revoked INTEGER, expires INTEGER, rpm INTEGER, models TEXT
+    );
+    CREATE TABLE IF NOT EXISTS usage (
+      keyId TEXT REFERENCES keys(id), started INTEGER, duration INTEGER,
+      model TEXT, endpoint TEXT, status INTEGER, input INTEGER, output INTEGER, cost REAL
+    );
+    CREATE INDEX IF NOT EXISTS by_key ON usage(keyId,started);
+    CREATE INDEX IF NOT EXISTS by_time ON usage(started);
+    CREATE TABLE IF NOT EXISTS routes (
+      model TEXT PRIMARY KEY, provider TEXT, input REAL, output REAL
+    );
+
+  `)
+  return db
+}
+
+export function addKey(db: DatabaseSync, key: string, options: Partial<Key>) {
+  const { username, models = [], rpm = 0, expires = null } = options
+  if (
+    typeof username !== 'string' ||
+    !username.trim() ||
+    username.length > 100 ||
+    !Array.isArray(models) ||
+    models.length > 200 ||
+    models.some((m) => typeof m !== 'string' || !m.trim() || m.length > 256) ||
+    !Number.isSafeInteger(rpm) ||
+    rpm < 0 ||
+    (expires !== null && (!Number.isSafeInteger(expires) || expires <= Date.now())) ||
+    !/^[a-zA-Z0-9._~+/-]{32,8192}=*$/.test(key)
+  )
+    throw new Error('Invalid key or settings')
+  const id = randomUUID()
+  db.prepare('INSERT INTO keys VALUES (?,?,?,?,NULL,?,?,?)').run(
+    id,
+    username.trim(),
+    digest(key),
+    Date.now(),
+    expires,
+    rpm,
+    JSON.stringify(models)
+  )
+  return id
+}
+
+export function lookup(db: DatabaseSync, secret: string): Key | undefined {
+  const row = db
+    .prepare(
+      `SELECT id,username,models,rpm,expires FROM keys
+    WHERE hash=? AND revoked IS NULL AND (expires IS NULL OR expires>?)`
+    )
+    .get(digest(secret), Date.now())
+  if (row) return { ...row, models: JSON.parse(String(row.models)) } as Key
+}
+
+export function report(db: DatabaseSync, days: number, keyId: string) {
+  const args = [Date.now() - days * 86400000, keyId, keyId]
+  const where = " FROM usage JOIN keys ON keys.id=usage.keyId WHERE started>=? AND (?='' OR keyId=?)"
+  const summary = db
+    .prepare(
+      `SELECT keyId, username, model, count(*) requests,
+    sum(status>=400) errors, round(avg(duration)) latency,
+    sum(input) input, sum(output) output, count(input) metered,
+    sum(cost) cost, count(cost) priced` +
+        where +
+        ' GROUP BY keyId,model ORDER BY requests DESC'
+    )
+    .all(...args)
+  const recent = db.prepare('SELECT username,usage.*' + where + ' ORDER BY started DESC LIMIT 100').all(...args)
+  return { summary, recent }
+}

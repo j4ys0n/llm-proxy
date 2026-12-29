@@ -1,744 +1,387 @@
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import './style.css'
+const tabs = ['Usage', 'API keys', 'Upstreams', 'Model routes']
+const tab = ref(location.pathname === '/keys' ? 1 : 0)
+const signed = ref(false),
+  busy = ref(false),
+  error = ref(''),
+  notice = ref('')
+const login = ref({}),
+  keys = ref([]),
+  providers = ref([]),
+  routes = ref([])
+const stats = ref({ summary: [], recent: [] }),
+  days = ref(7),
+  filter = ref('')
+const issued = ref(''),
+  draft = ref({}),
+  server = ref({}),
+  route = ref({})
+const totals = computed(() =>
+  stats.value.summary.reduce(
+    (t, r) => {
+      for (const k in t) t[k] += r[k] ?? 0
+      return t
+    },
+    { requests: 0, input: 0, output: 0, cost: 0, errors: 0, metered: 0, priced: 0 }
+  )
+)
+const format = (n) => (n == null ? '—' : n.toLocaleString())
+const cost = (n) => (n == null ? '—' : '$' + n.toFixed(6))
+const date = (n) => new Date(n).toLocaleString()
+function reset() {
+  signed.value = false
+  issued.value = ''
+  draft.value = {}
+  server.value = {}
+  route.value = {}
+  login.value = {}
+  keys.value = []
+  providers.value = []
+  routes.value = []
+  filter.value = ''
+}
+async function api(path, body, method = body ? 'POST' : 'GET') {
+  const r = await fetch(path, {
+    method,
+    headers: { 'X-Gateway-Admin': '1', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  })
+  if (r.status === 401) {
+    reset()
+    throw Error(path === '/auth/login' ? 'Check your credentials.' : 'Please sign in.')
+  }
+  if (r.status === 204) return
+  const data = await r.json().catch(() => null)
+  if (!r.ok)
+    throw Error(data?.error || (r.status === 429 ? 'Try again in a minute.' : 'Request failed (' + r.status + ')'))
+  return data
+}
+async function load() {
+  keys.value = await api('/api/keys')
+  const data = await api('/api/providers')
+  providers.value = data.providers
+  routes.value = data.routes
+  stats.value = await api('/api/analytics?days=' + days.value + '&id=' + filter.value)
+  signed.value = true
+}
+async function run(action) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    if (action) await action()
+    if (action !== logout) await load()
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+onMounted(() =>
+  run().then(() => {
+    if (error.value === 'Please sign in.') error.value = ''
+  })
+)
+async function logout() {
+  await api('/auth/logout', {})
+  reset()
+}
+async function signIn() {
+  await api('/auth/login', login.value)
+  login.value = {}
+}
+async function copyKey() {
+  try {
+    await navigator.clipboard.writeText(issued.value)
+    notice.value = 'Copied.'
+  } catch {
+    error.value = 'Select the key and copy it manually.'
+  }
+}
+async function issue() {
+  const { username, rpm, expires, models } = draft.value
+  issued.value = (
+    await api('/api/keys', {
+      username,
+      rpm: rpm || 0,
+      expires: expires ? Date.parse(expires) : null,
+      models: models
+        ? models
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+    })
+  ).key
+  draft.value = {}
+}
+function remove(path, message) {
+  if (confirm(message))
+    run(async () => {
+      await api(path, undefined, 'DELETE')
+      server.value = {}
+    })
+}
+async function saveServer() {
+  const { base, id, secret, clear } = server.value
+  await api('/api/providers', { base, id, secret, clear })
+  server.value = {}
+  notice.value = 'Server saved. Test the connection to refresh its models.'
+}
+async function saveRoute() {
+  const { model, provider, input, output } = route.value
+  const rate = (n) => (n === '' || n == null ? null : Number(n))
+  await api('/api/routes', { model, provider, input: rate(input), output: rate(output) })
+  route.value = {}
+}
+function viewUsage(id) {
+  filter.value=id
+  switchTo(0)
+}
+function editServer(p,event){
+  server.value={...p}
+  event.target.closest('section').scrollIntoView()
+}
+function switchTo(i) {
+  if (issued.value && tab.value !== i) {
+    if (!confirm('Leave this page? You will not be able to see the new key again.')) return
+    issued.value = ''
+  }
+  tab.value = i
+  error.value = ''
+  notice.value = ''
+  server.value = {}
+  run()
+}
+</script>
 <template>
-  <div id="app">
-    <div class="header">
-      <h1>API Key Management</h1>
-      <p class="subtitle">Manage API keys for LLM Proxy</p>
-      <div v-if="isAuthenticated" class="header-actions">
-        <div class="user-info">Logged in as: {{ username }}</div>
-        <button @click="logout" class="logout">Logout</button>
-      </div>
+  <header>
+    <div class="bar">
+      <strong><span class="logo">⇄</span> LLM Proxy</strong>
+      <button v-if="signed" @click="run(logout)">Sign out</button>
     </div>
-
-    <!-- Login Form -->
-    <div v-if="!isAuthenticated" class="login-form">
-      <h2>Login</h2>
-      <div v-if="loginError" class="alert error">{{ loginError }}</div>
-      <form @submit.prevent="login">
-        <div class="form-group">
-          <label for="username">Username</label>
-          <input type="text" id="username" v-model="loginUsername" required>
-        </div>
-        <div class="form-group">
-          <label for="password">Password</label>
-          <input type="password" id="password" v-model="loginPassword" required>
-        </div>
-        <button type="submit" :disabled="isLoading">
-          {{ isLoading ? 'Logging in...' : 'Login' }}
-        </button>
-      </form>
-    </div>
-
-    <!-- Main Content (after login) -->
-    <div v-else>
-      <!-- Tabs -->
-      <div class="tabs">
-        <button
-          :class="['tab', { active: activeTab === 'keys' }]"
-          @click="activeTab = 'keys'">
-          API Keys
-        </button>
-        <button
-          :class="['tab', { active: activeTab === 'analytics' }]"
-          @click="activeTab = 'analytics'">
-          Analytics
-        </button>
+  </header>
+  <main>
+    <form class="login panel" v-if="!signed" @submit.prevent="run(signIn)">
+      <small>Gateway administration</small>
+      <h1>Sign in</h1>
+      <label>Username<input required autocomplete="username" v-model="login.username" /></label>
+      <label>Password<input required type="password" autocomplete="current-password" v-model="login.password" /></label>
+      <button class="primary" :disabled="busy">Sign in</button>
+    </form>
+    <nav v-if="signed">
+      <button v-for="(label, i) in tabs" :key="label" :class="{ active: tab === i }" @click="switchTo(i)">
+        {{ label }}
+      </button>
+    </nav>
+    <p role="alert" v-if="error">{{ error }}</p>
+    <p role="status" v-if="notice">{{ notice }}</p>
+    <template v-if="signed">
+      <div class="bar">
+        <h1>{{ tabs[tab] }}</h1>
+        <button @click="run()" :disabled="busy">{{ busy ? 'Loading…' : 'Refresh' }}</button>
       </div>
-
-      <!-- Keys Tab -->
-      <div v-if="activeTab === 'keys'">
-        <div class="create-form">
-          <h2>Create New API Key</h2>
-          <div v-if="createError" class="alert error">{{ createError }}</div>
-          <div v-if="createSuccess" class="alert success">{{ createSuccess }}</div>
-          <form @submit.prevent="createKey">
-            <div class="form-group">
-              <label for="newUsername">Username</label>
-              <input type="text" id="newUsername" v-model="newUsername" required placeholder="Enter username for API key">
-            </div>
-            <button type="submit" :disabled="isLoading">
-              {{ isLoading ? 'Creating...' : 'Create API Key' }}
-            </button>
-          </form>
+      <section v-if="tab === 0">
+        <div class="filters">
+          <select aria-label="API key" v-model="filter" @change="run()">
+            <option value="">All keys</option>
+            <option v-for="k in keys" :value="k.id">{{ k.username }} · {{ k.id.slice(0, 8) }}</option>
+          </select>
+          <select aria-label="Period" v-model="days" @change="run()">
+            <option v-for="n in [1, 7, 30, 90, 365]" :value="n">Last {{ n === 1 ? '24 hours' : n + ' days' }}</option>
+          </select>
         </div>
-
-        <div class="keys-list">
-          <h2>Existing API Keys</h2>
-          <div v-if="listError" class="alert error">{{ listError }}</div>
-          <div v-if="isLoadingKeys" class="loading">Loading API keys...</div>
-          <div v-else-if="keys.length === 0" class="empty-state">
-            No API keys found. Create one above to get started.
-          </div>
-          <div v-else>
-            <div v-for="key in keys" :key="key.id" class="key-item">
-              <div class="key-info">
-                <div class="key-username">{{ key.username }}</div>
-                <div class="key-value">{{ key.key }}</div>
-                <div class="key-date">Created: {{ formatDate(key.createdAt) }}</div>
-              </div>
-              <div class="key-actions">
-                <button @click="copyToClipboard(key.key)" class="copy-btn">Copy</button>
-                <button @click="deleteKey(key.id)" class="secondary" :disabled="isLoading">Delete</button>
-              </div>
-            </div>
+        <div class="metrics">
+          <div
+            v-for="[title, n] in [
+              ['Requests', format(totals.requests)],
+              ['Errors', format(totals.errors)],
+              ['Tokens', totals.metered ? format(totals.input + totals.output) : '—'],
+              ['Est. cost', totals.priced ? cost(totals.cost) : '—']
+            ]"
+            class="panel"
+          >
+            <small>{{ title }}</small
+            ><b>{{ n }}</b>
           </div>
         </div>
-      </div>
-
-      <!-- Analytics Tab -->
-      <div v-if="activeTab === 'analytics'" class="analytics-view">
-        <div class="analytics-controls">
-          <h2>Request Analytics</h2>
-          <div class="controls-row">
-            <div class="form-group">
-              <label for="keySelect">Select API Key</label>
-              <select id="keySelect" v-model="selectedKeyId" @change="loadAnalytics">
-                <option value="">-- Select a key --</option>
-                <option v-for="key in keys" :key="key.id" :value="key.key">
-                  {{ key.username }}
-                </option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label for="startDate">Start Date</label>
-              <input type="datetime-local" id="startDate" v-model="startDate">
-            </div>
-            <div class="form-group">
-              <label for="endDate">End Date</label>
-              <input type="datetime-local" id="endDate" v-model="endDate">
-            </div>
-            <div class="form-group">
-              <label>&nbsp;</label>
-              <button @click="loadAnalytics" :disabled="!selectedKeyId || isLoadingAnalytics">
-                {{ isLoadingAnalytics ? 'Loading...' : 'Load Data' }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="analyticsError" class="alert error">{{ analyticsError }}</div>
-
-        <div v-if="isLoadingAnalytics" class="loading">Loading analytics...</div>
-
-        <div v-else-if="analyticsRecords.length === 0 && selectedKeyId" class="empty-state">
-          No analytics data found for the selected period.
-        </div>
-
-        <div v-else-if="analyticsRecords.length > 0" class="analytics-table">
+        <p>
+          Providers reported usage for {{ totals.metered }} of {{ totals.requests }} requests. Cost includes
+          {{ totals.priced }} priced requests.
+        </p>
+        <h2>By key and model</h2>
+        <div class="panel scroll">
           <table>
             <thead>
               <tr>
-                <th>Start Time</th>
-                <th>Elapsed (ms)</th>
-                <th>Status</th>
+                <th v-for="h in ['Key', 'Model', 'Requests', 'Errors', 'Avg. ms', 'Input', 'Output', 'Est. cost']">
+                  {{ h }}
+                </th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(record, index) in analyticsRecords" :key="index">
-                <td>{{ formatAnalyticsDate(record.startTime) }}</td>
-                <td>{{ calculateElapsed(record) }}</td>
-                <td>
-                  <span :class="['status-badge', record.endTime === null ? 'failed' : 'success']">
-                    {{ record.endTime === null ? 'Failed' : 'Success' }}
-                  </span>
-                </td>
+              <tr v-for="r in stats.summary">
+                <td>{{ r.username }} · {{ r.keyId.slice(0, 8) }}</td>
+                <td>{{ r.model }}</td>
+                <td>{{ r.requests }}</td>
+                <td>{{ r.errors }}</td>
+                <td>{{ r.latency }}</td>
+                <td>{{ format(r.input) }}</td>
+                <td>{{ format(r.output) }}</td>
+                <td>{{ cost(r.cost) }}</td>
               </tr>
             </tbody>
           </table>
-          <div class="analytics-summary">
-            <strong>Total Requests:</strong> {{ analyticsRecords.length }} |
-            <strong>Successful:</strong> {{ successfulRequests }} |
-            <strong>Failed:</strong> {{ failedRequests }}
-          </div>
+          <p v-if="!stats.summary.length">No inference requests in this period.</p>
         </div>
-      </div>
-    </div>
-  </div>
+        <h2>Latest requests</h2>
+        <div class="panel scroll">
+          <table>
+            <thead>
+              <tr>
+                <th v-for="h in ['Time', 'Key', 'Model', 'HTTP', 'Duration', 'Input', 'Output']">{{ h }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in stats.recent">
+                <td>{{ date(r.started) }}</td>
+                <td>{{ r.username }} · {{ r.keyId.slice(0, 8) }}</td>
+                <td>{{ r.model }}</td>
+                <td>{{ r.status }}</td>
+                <td>{{ r.duration }} ms</td>
+                <td>{{ format(r.input) }}</td>
+                <td>{{ format(r.output) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section v-if="tab === 1">
+        <div v-if="issued" class="panel">
+          <h2>Save this key now</h2>
+          <p>It cannot be displayed again.</p>
+          <code>{{ issued }}</code
+          ><button @click="copyKey">Copy key</button><button @click="issued = ''">Done</button>
+        </div>
+        <form v-else class="panel" @submit.prevent="run(issue)">
+          <h2>Create an inference key</h2>
+          <div class="grid">
+            <label
+              >Owner or label<input required maxlength="100" v-model.trim="draft.username" placeholder="Name"
+            /></label>
+            <label
+              >Allowed models<input v-model="draft.models" placeholder="All models, or comma-separated IDs"
+            /></label>
+            <label
+              >Requests per minute<input type="number" min="0" placeholder="Unlimited" v-model="draft.rpm"
+            /></label>
+            <label>Expires locally<input type="datetime-local" v-model="draft.expires" /></label>
+          </div>
+          <button class="primary" :disabled="busy">Create key</button>
+        </form>
+        <h2>Issued keys</h2>
+        <p v-if="!keys.length">No keys yet.</p>
+        <article v-for="k in keys" :key="k.id" class="panel">
+          <div class="bar">
+            <strong>{{ k.username }} · {{ k.id.slice(0, 8) }}</strong> <span v-if="k.revoked">Revoked</span
+            ><span v-else-if="k.expires && k.expires <= Date.now()">Expired</span>
+            <button v-else class="danger" @click="remove('/api/keys/' + k.id, 'Revoke this key immediately?')">
+              Revoke
+            </button>
+          </div>
+          <p>
+            {{ k.models.join(', ') || 'All models' }} · {{ k.rpm ? k.rpm + ' RPM' : 'Unlimited' }} ·
+            {{ k.expires ? 'Expires ' + date(k.expires) : 'No expiry' }}
+          </p>
+          <button
+            @click="viewUsage(k.id)"
+          >
+            View usage
+          </button>
+        </article>
+      </section>
+      <section v-if="tab === 2">
+        <form class="panel" @submit.prevent="run(saveServer)">
+          <h2>{{ server.id ? 'Edit' : 'Add' }} upstream</h2>
+          <div class="grid">
+            <label
+              >API base URL<input required type="url" v-model.trim="server.base" placeholder="https://host.example/v1"
+            /></label>
+            <label
+              >Provider API key<input
+                type="password"
+                autocomplete="new-password"
+                v-model.trim="server.secret"
+                :disabled="server.clear"
+                :placeholder="server.hasKey ? 'Leave blank to keep' : 'Optional'"
+            /></label>
+          </div>
+          <label v-if="server.hasKey"><input type="checkbox" v-model="server.clear" /> Remove saved credential</label>
+          <button class="primary" :disabled="busy">{{ server.id ? 'Save changes' : 'Add server' }}</button>
+          <button v-if="server.id" type="button" @click="server = {}">Cancel</button>
+        </form>
+        <h2>Configured servers</h2>
+        <p>The first enabled server receives requests for unknown models. A test fetches its model list.</p>
+        <p v-if="!providers.length">Add a server to start routing requests.</p>
+        <article v-for="p in providers" :key="p.id" class="panel">
+          <div class="bar">
+            <strong>{{ p.base }}</strong
+            ><span class="pill">{{ p.enabled ? p.status : 'Disabled' }}</span>
+          </div>
+          <p>{{ p.hasKey ? 'Credential saved' : 'No credential' }} · {{ p.models.length }} models</p>
+          <details v-if="p.models.length">
+            <summary>Show models</summary>
+            <p>{{ p.models.join(', ') }}</p>
+          </details>
+          <button
+            @click="editServer(p,$event)"
+          >
+            Edit
+          </button>
+          <button
+            @click="
+              run(async () => {
+                notice = (await api('/api/providers/' + p.id + '/test', {})).status
+              })
+            "
+          >
+            Test connection
+          </button>
+          <button @click="run(() => api('/api/providers', { id: p.id, base: p.base, enabled: !p.enabled }))">
+            {{ p.enabled ? 'Disable' : 'Enable' }}
+          </button>
+          <button class="danger" @click="remove('/api/providers/' + p.id, 'Remove ' + p.base + '?')">Remove</button>
+        </article>
+      </section>
+      <section v-if="tab === 3">
+        <form class="panel" @submit.prevent="run(saveRoute)">
+          <h2>Route a model</h2>
+          <p>Pin a model to a server to override discovery. Both USD rates are optional and apply to future traffic.</p>
+          <div class="grid">
+            <label>Model ID<input required list="models" v-model.trim="route.model" /></label>
+            <datalist id="models"><option v-for="m in providers.flatMap((p) => p.models)" :value="m" /></datalist>
+            <label
+              >Upstream<select required v-model="route.provider">
+                <option v-for="p in providers" :value="p.base">{{ p.base }}</option>
+              </select></label
+            >
+            <label>Input USD / million tokens<input type="number" min="0" step="any" v-model="route.input" /></label>
+            <label>Output USD / million tokens<input type="number" min="0" step="any" v-model="route.output" /></label>
+          </div>
+          <button class="primary" :disabled="busy">Save route</button>
+        </form>
+        <article v-for="r in routes" class="panel">
+          <strong>{{ r.model }}</strong>
+          <p>{{ r.provider }} · Input {{ cost(r.input) }} · Output {{ cost(r.output) }}</p>
+          <button @click="route = { ...r }">Edit</button
+          ><button class="danger" @click="run(() => api('/api/routes', { model: r.model, remove: true }))">
+            Remove route
+          </button>
+        </article>
+      </section>
+    </template>
+  </main>
 </template>
-
-<script setup>
-import { ref, onMounted, computed } from 'vue'
-
-// Authentication state
-const isAuthenticated = ref(false)
-const username = ref('')
-const loginUsername = ref('')
-const loginPassword = ref('')
-const loginError = ref('')
-
-// Loading states
-const isLoading = ref(false)
-const isLoadingKeys = ref(false)
-const isLoadingAnalytics = ref(false)
-
-// API Key management state
-const newUsername = ref('')
-const createError = ref('')
-const createSuccess = ref('')
-const listError = ref('')
-const keys = ref([])
-
-// Tab state
-const activeTab = ref('keys')
-
-// Analytics state
-const selectedKeyId = ref('')
-const startDate = ref('')
-const endDate = ref('')
-const analyticsRecords = ref([])
-const analyticsError = ref('')
-
-// Computed properties
-const successfulRequests = computed(() => {
-  return analyticsRecords.value.filter(r => r.endTime !== null).length
-})
-
-const failedRequests = computed(() => {
-  return analyticsRecords.value.filter(r => r.endTime === null).length
-})
-
-// API helper function
-const apiCall = async (url, options = {}) => {
-  const headers = {
-    'Content-Type': 'application/json',
-    ...options.headers
-  }
-
-  const response = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include' // Include cookies in requests
-  })
-
-  if (response.status === 401) {
-    isAuthenticated.value = false
-    username.value = ''
-    throw new Error('Unauthorized - please login again')
-  }
-
-  return response
-}
-
-// Authentication functions
-const login = async () => {
-  loginError.value = ''
-  isLoading.value = true
-
-  try {
-    const response = await fetch('/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include', // Include cookies
-      body: JSON.stringify({
-        username: loginUsername.value,
-        password: loginPassword.value
-      })
-    })
-
-    const data = await response.json()
-
-    if (response.ok && data.success) {
-      username.value = data.username
-      isAuthenticated.value = true
-      loginPassword.value = ''
-      await loadKeys()
-    } else {
-      loginError.value = data.error || 'Login failed'
-    }
-  } catch (error) {
-    loginError.value = 'Network error. Please try again.'
-  } finally {
-    isLoading.value = false
-  }
-}
-
-const logout = async () => {
-  try {
-    await fetch('/auth/logout', {
-      method: 'POST',
-      credentials: 'include'
-    })
-  } catch (error) {
-    console.error('Logout error:', error)
-  }
-
-  isAuthenticated.value = false
-  username.value = ''
-  keys.value = []
-  analyticsRecords.value = []
-  selectedKeyId.value = ''
-  activeTab.value = 'keys'
-}
-
-// API Key management functions
-const loadKeys = async () => {
-  listError.value = ''
-  isLoadingKeys.value = true
-
-  try {
-    const response = await apiCall('/api/keys')
-    const data = await response.json()
-
-    if (data.success) {
-      keys.value = data.keys
-    } else {
-      listError.value = data.message || 'Failed to load API keys'
-    }
-  } catch (error) {
-    listError.value = error.message || 'Failed to load API keys'
-  } finally {
-    isLoadingKeys.value = false
-  }
-}
-
-const createKey = async () => {
-  createError.value = ''
-  createSuccess.value = ''
-  isLoading.value = true
-
-  try {
-    const response = await apiCall('/api/keys', {
-      method: 'POST',
-      body: JSON.stringify({ username: newUsername.value })
-    })
-
-    const data = await response.json()
-
-    if (data.success) {
-      createSuccess.value = `API key created successfully for ${newUsername.value}`
-      newUsername.value = ''
-      await loadKeys()
-      setTimeout(() => { createSuccess.value = '' }, 5000)
-    } else {
-      createError.value = data.message || 'Failed to create API key'
-    }
-  } catch (error) {
-    createError.value = error.message || 'Failed to create API key'
-  } finally {
-    isLoading.value = false
-  }
-}
-
-const deleteKey = async (id) => {
-  if (!confirm('Are you sure you want to delete this API key?')) {
-    return
-  }
-
-  isLoading.value = true
-
-  try {
-    const response = await apiCall(`/api/keys/${id}`, {
-      method: 'DELETE'
-    })
-
-    const data = await response.json()
-
-    if (data.success) {
-      await loadKeys()
-    } else {
-      alert(data.message || 'Failed to delete API key')
-    }
-  } catch (error) {
-    alert(error.message || 'Failed to delete API key')
-  } finally {
-    isLoading.value = false
-  }
-}
-
-// Analytics functions
-const loadAnalytics = async () => {
-  if (!selectedKeyId.value) return
-
-  analyticsError.value = ''
-  isLoadingAnalytics.value = true
-
-  try {
-    let url = `/api/analytics/${selectedKeyId.value}`
-    const params = new URLSearchParams()
-
-    if (startDate.value) {
-      params.append('startDate', new Date(startDate.value).getTime().toString())
-    }
-    if (endDate.value) {
-      params.append('endDate', new Date(endDate.value).getTime().toString())
-    }
-
-    if (params.toString()) {
-      url += `?${params.toString()}`
-    }
-
-    const response = await apiCall(url)
-    const data = await response.json()
-
-    if (data.success) {
-      analyticsRecords.value = data.records
-    } else {
-      analyticsError.value = data.message || 'Failed to load analytics'
-    }
-  } catch (error) {
-    analyticsError.value = error.message || 'Failed to load analytics'
-  } finally {
-    isLoadingAnalytics.value = false
-  }
-}
-
-// Utility functions
-const copyToClipboard = async (text) => {
-  try {
-    await navigator.clipboard.writeText(text)
-    alert('API key copied to clipboard!')
-  } catch (error) {
-    // Fallback: navigator.clipboard requires HTTPS in most browsers
-    // Log error and show helpful message
-    console.error('Clipboard copy failed:', error)
-    alert(`Failed to copy. Please copy manually: ${text}`)
-  }
-}
-
-const formatDate = (dateString) => {
-  const date = new Date(dateString)
-  return date.toLocaleString()
-}
-
-const formatAnalyticsDate = (epochMs) => {
-  const date = new Date(epochMs)
-  const day = date.getDate().toString().padStart(2, '0')
-  const month = (date.getMonth() + 1).toString().padStart(2, '0')
-  const year = date.getFullYear()
-  const hours = date.getHours().toString().padStart(2, '0')
-  const minutes = date.getMinutes().toString().padStart(2, '0')
-  const seconds = date.getSeconds().toString().padStart(2, '0')
-  return `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`
-}
-
-const calculateElapsed = (record) => {
-  if (record.endTime === null) {
-    return 'N/A'
-  }
-  return record.endTime - record.startTime
-}
-
-// Lifecycle
-onMounted(async () => {
-  // Try to load keys to check if user is authenticated via cookie
-  try {
-    const response = await fetch('/api/keys', {
-      credentials: 'include'
-    })
-
-    if (response.ok) {
-      const data = await response.json()
-      if (data.success) {
-        isAuthenticated.value = true
-        keys.value = data.keys
-        // Note: username is not available without additional API call
-        // Could add /api/me endpoint if needed
-      }
-    }
-  } catch (error) {
-    // Not authenticated, show login form
-    console.log('Not authenticated on mount')
-  }
-})
-</script>
-
-<style scoped>
-* {
-  box-sizing: border-box;
-}
-
-#app {
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: 20px;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  color: #333;
-  line-height: 1.6;
-}
-
-.header {
-  background: white;
-  padding: 30px;
-  border-radius: 8px;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-  margin-bottom: 30px;
-}
-
-h1 {
-  font-size: 28px;
-  margin-bottom: 10px;
-}
-
-.subtitle {
-  color: #666;
-  font-size: 14px;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 20px;
-}
-
-.user-info {
-  color: #666;
-  font-size: 14px;
-}
-
-.tabs {
-  display: flex;
-  gap: 10px;
-  margin-bottom: 20px;
-}
-
-.tab {
-  background: white;
-  border: 2px solid #e0e0e0;
-  color: #666;
-  padding: 12px 24px;
-  border-radius: 8px 8px 0 0;
-  font-size: 14px;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-
-.tab:hover {
-  background: #f5f5f5;
-  border-color: #4CAF50;
-}
-
-.tab.active {
-  background: white;
-  border-color: #4CAF50;
-  border-bottom-color: white;
-  color: #4CAF50;
-  font-weight: 600;
-}
-
-.login-form,
-.create-form,
-.keys-list,
-.analytics-view,
-.analytics-controls {
-  background: white;
-  padding: 30px;
-  border-radius: 8px;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-  margin-bottom: 20px;
-}
-
-h2 {
-  margin-bottom: 20px;
-  font-size: 20px;
-}
-
-.form-group {
-  margin-bottom: 20px;
-}
-
-label {
-  display: block;
-  margin-bottom: 8px;
-  font-weight: 500;
-  color: #555;
-}
-
-input[type="text"],
-input[type="password"],
-input[type="datetime-local"],
-select {
-  width: 100%;
-  padding: 12px;
-  border: 1px solid #ddd;
-  border-radius: 4px;
-  font-size: 14px;
-  transition: border-color 0.2s;
-}
-
-input[type="text"]:focus,
-input[type="password"]:focus,
-input[type="datetime-local"]:focus,
-select:focus {
-  outline: none;
-  border-color: #4CAF50;
-}
-
-button {
-  background: #4CAF50;
-  color: white;
-  border: none;
-  padding: 12px 24px;
-  border-radius: 4px;
-  font-size: 14px;
-  cursor: pointer;
-  transition: background 0.2s;
-}
-
-button:hover {
-  background: #45a049;
-}
-
-button:disabled {
-  background: #ccc;
-  cursor: not-allowed;
-}
-
-button.secondary {
-  background: #f44336;
-}
-
-button.secondary:hover {
-  background: #da190b;
-}
-
-button.logout {
-  background: #666;
-}
-
-button.logout:hover {
-  background: #555;
-}
-
-button.copy-btn {
-  background: #2196F3;
-  padding: 6px 12px;
-  font-size: 12px;
-  margin-right: 10px;
-}
-
-button.copy-btn:hover {
-  background: #1976D2;
-}
-
-.alert {
-  padding: 12px 16px;
-  border-radius: 4px;
-  margin-bottom: 20px;
-}
-
-.alert.error {
-  background: #ffebee;
-  color: #c62828;
-  border-left: 4px solid #c62828;
-}
-
-.alert.success {
-  background: #e8f5e9;
-  color: #2e7d32;
-  border-left: 4px solid #2e7d32;
-}
-
-.key-item {
-  padding: 20px;
-  border: 1px solid #e0e0e0;
-  border-radius: 4px;
-  margin-bottom: 15px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  transition: box-shadow 0.2s;
-}
-
-.key-item:hover {
-  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-}
-
-.key-info {
-  flex: 1;
-}
-
-.key-username {
-  font-weight: 600;
-  font-size: 16px;
-  margin-bottom: 8px;
-  color: #333;
-}
-
-.key-value {
-  font-family: 'Courier New', monospace;
-  font-size: 13px;
-  color: #666;
-  background: #f5f5f5;
-  padding: 8px 12px;
-  border-radius: 4px;
-  margin-bottom: 8px;
-  word-break: break-all;
-}
-
-.key-date {
-  font-size: 12px;
-  color: #999;
-}
-
-.key-actions {
-  margin-left: 20px;
-}
-
-.empty-state,
-.loading {
-  text-align: center;
-  padding: 40px;
-  color: #999;
-}
-
-.controls-row {
-  display: grid;
-  grid-template-columns: 2fr 1.5fr 1.5fr 1fr;
-  gap: 15px;
-  align-items: end;
-}
-
-.analytics-table {
-  overflow-x: auto;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 20px;
-}
-
-thead {
-  background: #f5f5f5;
-}
-
-th, td {
-  padding: 12px;
-  text-align: left;
-  border-bottom: 1px solid #e0e0e0;
-}
-
-th {
-  font-weight: 600;
-  color: #555;
-}
-
-tbody tr:hover {
-  background: #f9f9f9;
-}
-
-.status-badge {
-  padding: 4px 12px;
-  border-radius: 12px;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.status-badge.success {
-  background: #e8f5e9;
-  color: #2e7d32;
-}
-
-.status-badge.failed {
-  background: #ffebee;
-  color: #c62828;
-}
-
-.analytics-summary {
-  margin-top: 20px;
-  padding: 15px;
-  background: #f5f5f5;
-  border-radius: 4px;
-  font-size: 14px;
-}
-</style>

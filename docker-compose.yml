@@ -1,18 +1,16 @@
-version: '3.6'
-
 services:
   llmp:
-    image: ghcr.io/j4ys0n/llm-proxy:1.5.4
+    image: ghcr.io/j4ys0n/llm-proxy:1.7.0
     container_name: llmp
     hostname: llmp
     restart: unless-stopped
     ports:
-      - 8080:8080
+      - 127.0.0.1:8080:8080
       - 443:443
     volumes:
-      - .env:/app/.env
+      - .env:/app/.env:ro
       - ./data:/app/data
-      - ./cloudflare_credentials:/opt/cloudflare/credentials
+      - ./cloudflare_credentials:/opt/cloudflare/credentials:ro
       - ./nginx:/etc/nginx/conf.d # nginx configs
       - ./certs:/etc/letsencrypt # tsl certificates
     logging:

@@ -1,175 +1,140 @@
-import { Express, NextFunction, Request, RequestHandler, Response } from 'express'
-import { log, md5, sleep, extractDomainName } from '../utils/general'
-import axios, { AxiosRequestConfig } from 'axios'
+import { Express, RequestHandler } from 'express'
+import { DatabaseSync } from 'node:sqlite'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { Key, lookup } from '../store'
+import { Meter } from '../usage'
 
-export interface Model {
-  id: string
-  object: string
-  owned_by: string
-  permission: Array<any>
-}
+import { configureProviders } from '../providers'
 
-export interface ModelMap {
-  [key: string]: { url: string; model: Model }
-}
-
-const defaultContentType = 'application/json'
-
-function getPath(url: string): { path: string, base: string, apiKey?: string } {
-  try {
-    const urlParts = url.split('|')
-    const apiKey = urlParts.length > 1 ? urlParts[1] : undefined
-    const { origin, pathname } = new URL(urlParts[0])
-    return {
-      path: pathname === '/' ? '/v1' : pathname,
-      base: origin,
-      apiKey
+export function gateway(app: Express, db: DatabaseSync, targets: string, admin: RequestHandler, key: Buffer) {
+  const { providers, refresh } = configureProviders(app, db, targets, admin, key)
+  app.post('/api/routes', admin, (req, res) => {
+    const { model, provider: base, input = null, output = null, remove } = req.body
+    if (typeof model !== 'string' || !model.trim() || model.length > 256) return res.sendStatus(400)
+    if (remove) db.prepare('DELETE FROM routes WHERE model=?').run(model)
+    else {
+      if (
+        !providers.some((p) => p.base === base) ||
+        [input, output].some((n) => n !== null && (!Number.isFinite(n) || n < 0))
+      )
+        return res.sendStatus(400)
+      db.prepare('INSERT OR REPLACE INTO routes VALUES (?,?,?,?)').run(model, base, input, output)
     }
-  } catch (error) {
-    // Return the input if it's already a path starting with '/'
-    if (url.startsWith('/')) return { path: url, base: 'http://localhost' }
-    // Return '/v1' for invalid URLs
-    return { path: '/v1', base: 'http://localhost' }
-  }
-}
+    res.sendStatus(204)
+  })
 
-async function fetchModels(targetUrls: string[]): Promise<ModelMap> {
-  const tmp: ModelMap = {}
-  for (const urlAndToken of targetUrls) {
-    const { path, base, apiKey } = getPath(urlAndToken)
-    const headers: { [key: string]: string } = {
-      accept: defaultContentType,
-      'Content-Type': defaultContentType
-    }
-    if (apiKey != null && apiKey !== '') {
-      headers['Authorization'] = `Bearer ${apiKey}`
-    }
-    const params = {
-      method: 'GET',
-      url: `${base}${path}/models`,
-      headers
-    }
-    try {
-      const response = await axios(params)
-      const models = response.data.data || []
-      const hostId = extractDomainName(base)
-      models.forEach((model: Model) => {
-        const hash = md5(model.id)
-        tmp[hash] = { url: urlAndToken, model }
-      })
-      log('info', `Models cached successfully for ${base}. [${models.map((m: Model) => m.id).join(', ')}]`)
-    } catch (error) {
-      log('error', `Error fetching models from ${base}${path}/models: ${(error as any).toString()}`)
-    }
-  }
-  return tmp
-}
-
-export class LLMController {
-  private app: Express
-  private requestHandlers: RequestHandler[]
-  private targetUrls: Array<string> = []
-  private modelCache: ModelMap = {}
-
-  constructor({
-    app,
-    requestHandlers,
-    targetUrls
-  }: {
-    app: Express
-    requestHandlers: RequestHandler[]
-    targetUrls: string[]
-  }) {
-    this.app = app
-    this.requestHandlers = requestHandlers
-    this.targetUrls = targetUrls
-  }
-
-  public registerRoutes(): void {
-    this.app.get('/v1/models', ...this.requestHandlers, this.models.bind(this))
-    this.app.use('/', ...this.requestHandlers, this.forwardPostRequest.bind(this))
-    log('info', 'LLMController routes registered')
-    log('info', 'fetching model lists')
-    this.cacheModels()
-  }
-
-  private async cacheModels() {
-    while (true) {
-      this.modelCache = await fetchModels(this.targetUrls)
-      await sleep(60000)
-    }
-  }
-
-  private models(req: Request, res: Response): void {
-    const combinedModels = Object.values(this.modelCache).map((item) => item.model)
-    res.json({ data: combinedModels, object: 'list' })
-  }
-
-  public async forwardPostRequest(req: Request, res: Response, next: NextFunction) {
-    if (
-      req.method === 'POST' &&
-      (req.path.startsWith('v1') || req.path.startsWith('/v1')) &&
-      req.body != null &&
-      req.body.model != null &&
-      this.targetUrls.length > 0
-    ) {
-      const { model: modelId } = req.body
-      const { base: firstBaseUrl, path: firstPath, apiKey: firstApiKey } = getPath(this.targetUrls[0])
-      let targetUrl = firstBaseUrl // Default to first URL if no matching model found
-      let targetPath = firstPath
-      let targetApiKey = firstApiKey
-
-      const hash = md5(modelId)
-      if (modelId && this.modelCache[hash]) {
-        const { path, base, apiKey } = getPath(this.modelCache[hash].url)
-        targetUrl = base
-        targetPath = path
-        targetApiKey = apiKey
+  // Keep limits local to this single-process deployment.
+  const windows = new Map<string, { until: number; count: number }>()
+  const auth: RequestHandler = (req, res, next) => {
+    const secret = req.get('Authorization')?.match(/^Bearer (\S+)$/i)?.[1]
+    const key = secret && lookup(db, secret)
+    if (!key) return res.sendStatus(401)
+    if (key.rpm) {
+      const now = Date.now()
+      let w = windows.get(key.id)
+      if (!w || w.until <= now) {
+        w = { until: now + 60000, count: 0 }
+        windows.set(key.id, w)
       }
-      const reqPath = req.path.startsWith('/v1/') ? req.path.replace('/v1', targetPath) : `${targetPath}${req.path}`
-      const fullUrl = new URL(reqPath, targetUrl).toString()
-      log('info', `Forwarding request to: ${fullUrl} -> ${modelId}`)
-      const headers = { ...req.headers }
-      if (targetApiKey) {
-        headers['Authorization'] = `Bearer ${targetApiKey}`
-      }
+      if (++w.count > key.rpm) return res.sendStatus(429)
+    }
+    res.locals.key = key
+    next()
+  }
+  app.get('/v1/models', auth, (_, res) => {
+    const key: Key = res.locals.key
+    const models = new Map(providers.filter((p) => p.enabled).flatMap((p) => p.models.map((m) => [m.id, m] as const)))
+    for (const r of db.prepare('SELECT model,provider FROM routes').all()) {
+      const id = String(r.model)
+      if (providers.some((p) => p.base === r.provider && p.enabled)) models.set(id, models.get(id) ?? { id })
+      else models.delete(id)
+    }
+    res.json({
+      object: 'list',
+      data: [...models.values()].filter((m) => !key.models.length || key.models.includes(m.id))
+    })
+  })
+  app.post('/v1/*', auth, async (req, res) => {
+    const key: Key = res.locals.key
+    const model = req.body?.model
+    if (typeof model !== 'string' || !model.trim() || model.length > 256 || !/^\/v1\/[a-zA-Z0-9_/-]+$/.test(req.path))
+      return res.sendStatus(400)
+    if (key.models.length && !key.models.includes(model)) return res.sendStatus(403)
+    const started = Date.now()
+    const abort = new AbortController()
+    let meter = new Meter(false)
+    let price: number | null = null
+    let recorded = false
+    function record(status: number) {
+      if (recorded) return
+      recorded = true
       try {
-        const axiosConfig: AxiosRequestConfig = {
-          method: req.method,
-          url: fullUrl,
-          headers,
-          data: req.body,
-          responseType: 'stream'
-        }
-
-        // Remove headers that might cause issues
-        if (axiosConfig.headers != null) {
-          delete axiosConfig.headers['host']
-          delete axiosConfig.headers['content-length']
-        }
-
-        const axiosResponse = await axios(axiosConfig)
-
-        // Forward the response status and headers
-        res.status(axiosResponse.status)
-        Object.entries(axiosResponse.headers).forEach(([key, value]) => {
-          res.setHeader(key, value)
-        })
-
-        // Pipe the response data
-        axiosResponse.data.pipe(res)
-      } catch (error) {
-        log(`Error forwarding request: ${(error as any).toString()}`, 'error')
-        if (axios.isAxiosError(error) && error.response) {
-          // log(`Error response from ${fullUrl}:`, 'error', error.response.data)
-          log(`Request body caused error:`, 'error', req.body)
-          res.status(error.response.status).json({ error: 'Error processing request' })
-        } else {
-          res.status(500).json({ error: 'Internal Server Error' })
-        }
+        db.prepare('INSERT INTO usage VALUES (?,?,?,?,?,?,?,?,?)').run(
+          key.id,
+          started,
+          Date.now() - started,
+          model,
+          req.path,
+          status,
+          meter.input,
+          meter.output,
+          price
+        )
+      } catch {
+        console.error('Failed to persist request metrics')
       }
-    } else {
-      next()
     }
-  }
+    res.once('finish', () => record(res.statusCode))
+    res.once('close', () => {
+      abort.abort()
+      record(499)
+    })
+    try {
+      const route = db.prepare('SELECT * FROM routes WHERE model=?').get(model)
+      const active = providers.filter((p) => p.enabled)
+      const p = route
+        ? active.find((p) => p.base === route.provider)
+        : ([...active].reverse().find((p) => p.models.some((m) => m.id === model)) ?? active[0])
+      if (!p) return res.sendStatus(503)
+      const upstream = await fetch(p.base + req.path.slice(3), {
+        method: 'POST',
+        headers: p.headers,
+        body: JSON.stringify(req.body),
+        redirect: 'error',
+        signal: abort.signal
+      })
+      if (!upstream.ok || !upstream.body) {
+        await upstream.body?.cancel()
+        return res.status(upstream.status).json({ error: 'Provider request failed' })
+      }
+      const type = upstream.headers.get('content-type') || 'application/json'
+      res.set('Content-Security-Policy', "default-src 'none'; sandbox")
+      meter = new Meter(type.includes('event-stream'))
+      res.status(upstream.status).set('Content-Type', type).set('X-Accel-Buffering', 'no')
+      await pipeline(
+        Readable.fromWeb(upstream.body),
+        async function* (source) {
+          for await (const chunk of source) {
+            meter.write(chunk)
+            yield chunk
+          }
+          meter.consume()
+          if (
+            route &&
+            typeof route.input === 'number' &&
+            typeof route.output === 'number' &&
+            meter.input !== null &&
+            meter.output !== null
+          )
+            price = (meter.input * route.input + meter.output * route.output) / 1000000
+        },
+        res
+      )
+    } catch {
+      if (!res.headersSent && !res.destroyed) res.sendStatus(502)
+      else res.destroy()
+    }
+  })
+  return refresh
 }

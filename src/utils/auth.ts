@@ -1,100 +1,48 @@
-import { NextFunction, Request, Response, RequestHandler } from 'express'
-import jwt from 'jsonwebtoken'
-import { log } from './general'
-import { ApiKeyManager } from './apikeys'
-import { RequestTracker } from './requestTracker'
+import { Express, RequestHandler } from 'express'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { digest } from '../store'
 
-
-const jwtSecret = process.env.JWT_SECRET || 'your-jwt-secret'
-const apiKeyManager = new ApiKeyManager()
-const requestTracker = new RequestTracker()
-
-
-export const tokenMiddleware: RequestHandler = (req: Request, res: Response, next: NextFunction) => {
-  // Try to get token from cookie first, then fall back to Authorization header
-  let token: string | undefined
-
-  // Check cookie (preferred for web UI)
-  if (req.cookies && req.cookies.auth_token) {
-    token = req.cookies.auth_token
-  }
-  // Fall back to Authorization header (for API clients)
-  else if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-    token = req.headers.authorization.split(' ')[1]
-  }
-
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, jwtSecret, {
-        algorithms: ['HS256'],
-        ignoreExpiration: true
-      })
-      ;(req as any).user = decoded
-      next()
-    } catch (error) {
-      log('error', `Token verification failed: ${(error as any).toString()}`)
-      res.status(401).json({ error: 'Invalid token' })
+export function registerAdmin(app: Express, env: NodeJS.ProcessEnv): RequestHandler {
+  const { AUTH_USERNAME: username, AUTH_PASSWORD: password } = env
+  if (!username?.trim() || !password || password.length < 12 || password === 'secure_password')
+    throw new Error('Set AUTH_USERNAME and a new AUTH_PASSWORD of at least 12 characters')
+  const sessions = new Map<string, number>()
+  const lifetime = 8 * 3600000
+  const cookie = { httpOnly: true, secure: env.COOKIE_SECURE !== 'false', sameSite: 'strict' as const }
+  let failures = 0,
+    reset = 0
+  app.use(['/auth', '/api', '/nginx'], (req, res, next) => {
+    res.set('Cache-Control', 'no-store')
+    if (req.get('X-Gateway-Admin') !== '1') return res.sendStatus(403)
+    next()
+  })
+  app.post('/auth/login', (req, res) => {
+    const now = Date.now()
+    if (now >= reset) {
+      failures = 0
+      reset = now + 60000
     }
-  } else {
-    log('warn', 'Authentication required: no token found')
-    res.status(401).json({ error: 'Authentication required' })
-  }
-}
-
-export const apiKeyMiddleware: RequestHandler = async (req: Request, res: Response, next: NextFunction) => {
-  const authHeader = req.headers.authorization
-
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const apiKey = authHeader.split(' ')[1]
-
-    try {
-      const validKey = await apiKeyManager.validateKey(apiKey)
-
-      if (validKey) {
-        ;(req as any).apiKey = validKey
-
-        // Track request start time
-        const startTime = Date.now()
-
-        // Track response completion
-        const originalEnd = res.end.bind(res)
-        let responseSent = false
-
-        res.end = function(...args: any[]): any {
-          if (!responseSent) {
-            responseSent = true
-            const endTime = Date.now()
-
-            // Track successful completion
-            requestTracker.trackRequest(apiKey, startTime, endTime).catch(err => {
-              log('error', 'Failed to track request', err)
-            })
-          }
-          return originalEnd(...args)
-        } as any
-
-        // Track errors
-        res.on('error', () => {
-          if (!responseSent) {
-            responseSent = true
-            // Track failed request
-            requestTracker.trackRequest(apiKey, startTime, null).catch(err => {
-              log('error', 'Failed to track failed request', err)
-            })
-          }
-        })
-
-        next()
-      } else {
-        log('warn', `Invalid API key attempted: ${apiKey.substring(0, 10)}...`)
-        res.status(401).json({ error: 'Invalid API key' })
-      }
-    } catch (error) {
-      log('error', `API key validation error: ${(error as any).toString()}`)
-      res.status(500).json({ error: 'Internal server error' })
+    if (failures >= 20) return res.sendStatus(429)
+    if (
+      req.body?.username !== username ||
+      typeof req.body.password !== 'string' ||
+      !timingSafeEqual(Buffer.from(digest(password)), Buffer.from(digest(req.body.password)))
+    ) {
+      failures++
+      return res.sendStatus(401)
     }
-  } else {
-    log('warn', 'API key missing in Authorization header')
-    res.status(401).json({ error: 'Missing API key' })
+    for (const [token, expiry] of sessions) if (expiry <= now) sessions.delete(token)
+    if (sessions.size >= 100) return res.sendStatus(429)
+    const token = randomBytes(32).toString('hex')
+    sessions.set(token, now + lifetime)
+    res.cookie('gateway_session', token, { ...cookie, maxAge: lifetime }).json({ username })
+  })
+  app.post('/auth/logout', (req, res) => {
+    sessions.delete(req.cookies.gateway_session)
+    res.clearCookie('gateway_session', cookie).sendStatus(204)
+  })
+  return (req, res, next) => {
+    if ((sessions.get(req.cookies.gateway_session) ?? 0) <= Date.now()) return res.sendStatus(401)
+    next()
   }
 }
