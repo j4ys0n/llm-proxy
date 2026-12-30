@@ -37,12 +37,6 @@ function endpoint(path: string, route: unknown) {
 }
 
 export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.ProcessEnv) {
-  const trusted =
-    env.TRUSTED_PROXIES?.split(',')
-      .map((s) => s.trim())
-      .filter(Boolean) ?? []
-  if (env.START_NGINX !== 'false') trusted.push('loopback')
-  if (trusted.length) app.set('trust proxy', trusted)
   const logIPs = env.LOG_CLIENT_IP !== 'false'
   const insert = db.prepare(`INSERT INTO usage
     (keyId,started,duration,model,endpoint,status,input,output,cost,details)
@@ -54,7 +48,9 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
     const path = req.path
     const requestId = randomUUID()
     const peerIp = logIPs ? ip(req.socket.remoteAddress) : null
-    const clientIp = logIPs ? (ip(req.ip) ?? peerIp) : null
+    // One proxy hop for logging only. Never use this value for authorization.
+    const forwarded = req.get('X-Forwarded-For')?.split(',').at(-1)?.trim()
+    const clientIp = logIPs ? (ip(forwarded) ?? peerIp) : null
     res.locals.requestId = requestId
     res.setHeader('X-Request-ID', requestId)
     let recorded = false

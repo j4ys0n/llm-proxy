@@ -388,8 +388,7 @@ test('access log covers all outcomes once without secrets and correlates usage, 
     START_NGINX: 'false',
     AUTH_USERNAME: 'owner',
     AUTH_PASSWORD: 'password-never-log',
-    TARGET_URLS: provider + '|provider-key-never-log',
-    TRUSTED_PROXIES: '127.0.0.1/32'
+    TARGET_URLS: provider + '|provider-key-never-log'
   }
   const { app, db } = createApp(env)
   t.after(() => db.close())
@@ -452,28 +451,46 @@ test('access log covers all outcomes once without secrets and correlates usage, 
   assert(!JSON.stringify(logs).includes(key))
   assert.doesNotMatch(JSON.stringify(logs), /never-log|not-for-logs|provider-secret-response|forged/)
 })
-test('IP logging ignores untrusted forwarding, handles proxy chains and can be disabled', async (t) => {
+test('IP logging follows one proxy hop without a configured IP and can be disabled', async (t) => {
   const events = []
   t.mock.method(console, 'log', (line) => events.push(JSON.parse(line)))
-  for (const [trusted, enabled, expected] of [
-    ['', 'true', '127.0.0.1'],
-    ['127.0.0.1', 'true', '192.0.2.17'],
-    ['127.0.0.1,192.0.2.17', 'true', '198.51.100.1'],
-    ['127.0.0.1', 'false', null]
-  ]) {
+  for (const enabled of [true, false]) {
     const { app, db } = createApp({
       DATA_DIR: temp(t),
       AUTH_USERNAME: 'admin',
       AUTH_PASSWORD: 'local-testing-pass',
       START_NGINX: 'false',
-      TRUSTED_PROXIES: trusted,
-      LOG_CLIENT_IP: enabled
+      LOG_CLIENT_IP: String(enabled)
     })
     t.after(() => db.close())
     const base = await listen(t, createServer(app))
-    await fetch(base + '/admin', { headers: { 'X-Forwarded-For': '198.51.100.1, 192.0.2.17' } })
-    assert.equal(events.at(-1).clientIp, expected)
-    if (!expected) assert.equal(events.at(-1).peerIp, null)
+    for (const [header, expected] of [
+      ['192.0.2.17', '192.0.2.17'],
+      ['198.51.100.1, 192.0.2.17', '192.0.2.17'],
+      ['2001:db8::2', '2001:db8::2'],
+      ['::ffff:192.0.2.17', '192.0.2.17'],
+      ['198.51.100.1, invalid', '127.0.0.1'],
+      [null, '127.0.0.1']
+    ]) {
+      await fetch(base + '/', { headers: header ? { 'X-Forwarded-For': header } : {} })
+      assert.equal(events.at(-1).clientIp, enabled ? expected : null)
+      assert.equal(events.at(-1).peerIp, enabled ? '127.0.0.1' : null)
+    }
+    // Linux loopback supports different source addresses without interface aliases.
+    if (enabled && process.platform === 'linux') {
+      for (const localAddress of ['127.0.0.2', '127.0.0.3']) {
+        await new Promise((resolve, reject) => {
+          require('node:http')
+            .get(base + '/', { localAddress, agent: false, headers: { 'X-Forwarded-For': '192.0.2.17' } }, (r) => {
+              r.resume()
+              r.on('end', resolve)
+            })
+            .on('error', reject)
+        })
+        assert.equal(events.at(-1).clientIp, '192.0.2.17')
+        assert.equal(events.at(-1).peerIp, localAddress)
+      }
+    }
   }
 })
 test('duration-only, zero token and total-only usage remain distinct', () => {

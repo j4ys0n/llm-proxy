@@ -4,7 +4,7 @@ A single-instance OpenAI-compatible gateway with a Vue admin console. The gatewa
 
 ## Older Docker hosts with an external reverse proxy
 
-If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.9.0-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
+If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.9.1-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
 
 ## Request logs
 
@@ -21,7 +21,7 @@ docker logs -f --tail 50 llmp | jq -Rrc 'fromjson? | select(.event == "request")
 
 ### Client IP behind an external proxy
 
-Use `START_NGINX=false` and set `TRUSTED_PROXIES` to the IP of the reverse proxy connecting to the gateway (comma-separated IPs or trusted proxy CIDRs). Check `peerIp` in logs and verify it belongs to your proxy before adding it. Do not trust an entire client LAN or a shared NAT address. Recreate the gateway after updating the environment. The built-in Nginx configuration trusts loopback when enabled.
+With `START_NGINX=false`, keep the gateway reachable only from your reverse proxy. No proxy address configuration is required. The gateway records the rightmost IP in `X-Forwarded-For` as `clientIp` and the immediate connection address as `peerIp`. Missing or invalid forwarded IPs fall back to the peer. This affects logs and usage records only. A direct client can forge a forwarded address if it can bypass the proxy.
 
 The edge proxy must overwrite the incoming header in both public and private locations:
 
@@ -29,7 +29,7 @@ The edge proxy must overwrite the incoming header in both public and private loc
 proxy_set_header X-Forwarded-For $remote_addr;
 ```
 
-The gateway ignores forwarding headers from untrusted peers. With a trusted proxy, `clientIp` is the first untrusted address walking back through the chain. Set `LOG_CLIENT_IP=false` to omit both addresses from future logs and usage records. Existing entries remain.
+Set `LOG_CLIENT_IP=false` to omit both addresses from future logs and usage records. Existing entries remain.
 
 ## Endpoint access
 
@@ -44,7 +44,7 @@ Use [gateway.conf.example](gateway.conf.example) with the bundled Nginx. Replace
 
 ## Upgrade from 1.5.4
 
-1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.9.0`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
+1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.9.1`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
 2. Use the Nginx config above with your existing TLS paths and trusted admin network. Run `docker compose up -d llmp`.
 3. Open `https://your-host/admin`. Sign in with the credentials in the mounted file. If they are missing, short or the old default, enter the one-time code from the container logs and create an administrator. This code expires after 30 minutes or a restart. Restrict access to the logs. A UI-created administrator persists in SQLite and takes precedence over the environment.
 4. Choose **API keys → Import existing key** and paste your client key. The browser sends only its hash. Existing clients receive 401 until import. Test an inference call and check Usage. No JWT signing secret is needed.
