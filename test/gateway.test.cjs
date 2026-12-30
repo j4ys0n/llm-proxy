@@ -370,6 +370,10 @@ test('access log covers all outcomes once without secrets and correlates usage, 
     t,
     createServer((req, res) => {
       upstreamId = req.headers['x-request-id']
+      if (req.url.endsWith('/audio/speech')) {
+        res.setHeader('Content-Type', 'audio/wav')
+        return res.end('test')
+      }
       if (req.url.endsWith('transcriptions'))
         return res.end('{"text":"not-for-logs","usage":{"type":"duration","seconds":4}}')
       if (req.url.endsWith('/completions') && !req.url.includes('chat')) {
@@ -402,9 +406,11 @@ test('access log covers all outcomes once without secrets and correlates usage, 
     'X-Request-ID': 'forged',
     Cookie: 'auth=cookie-never-log'
   }
+  let session
   async function send(path, body, extra = {}) {
     const count = logs.length
     const r = await fetch(base + path, { method: body ? 'POST' : 'GET', headers: { ...headers, ...extra }, body })
+    if (r.headers.has('set-cookie')) session = r.headers.get('set-cookie').split(';')[0]
     await r.text()
     assert.equal(logs.length, count + 1)
     const log = logs.at(-1)
@@ -412,6 +418,26 @@ test('access log covers all outcomes once without secrets and correlates usage, 
     assert.equal(log.requestId, r.headers.get('x-request-id'))
     assert.notEqual(log.requestId, 'forged')
     assert.equal(log.status, r.status)
+    assert(!Object.values(log).includes(null))
+    if (!log.upstream) {
+      const common = [
+        'event',
+        'timestamp',
+        'requestId',
+        'method',
+        'endpoint',
+        'status',
+        'durationMs',
+        'peerIp',
+        'clientIp',
+        'responseBytes',
+        'failure'
+      ]
+      assert.deepEqual(
+        Object.keys(log).filter((k) => !common.includes(k)),
+        []
+      )
+    }
     return log
   }
   const payload = JSON.stringify({ model: 'demo', stream: true, prompt: 'not-for-logs' })
@@ -432,7 +458,11 @@ test('access log covers all outcomes once without secrets and correlates usage, 
   assert(event.responseBytes > 0)
   const { report } = require('../dist/store')
   assert.equal(report(db, 1, id).recent[0].details.requestId, event.requestId)
-  assert.equal((await send('/v1/completions', payload)).failure, 'upstream_http')
+  const rejected = await send('/v1/completions', payload)
+  assert.equal(rejected.failure, 'upstream_http')
+  assert.equal(rejected.upstreamStatus, 404)
+  assert(!('totalTokens' in rejected))
+  assert.equal((await send('/v1/models')).status, 200)
   assert.equal((await send('/v1/models', null, { Authorization: 'Bearer bad-key-never-log' })).status, 401)
   assert.equal((await send('/v1/embeddings', payload)).failure, 'endpoint_disabled')
   assert.equal((await send('/api/keys/path-never-log')).status, 403)
@@ -447,7 +477,27 @@ test('access log covers all outcomes once without secrets and correlates usage, 
     ).status,
     200
   )
+  for (const path of ['/api/endpoints', '/api/analytics', '/api/pricing']) {
+    const event = await send(path, null, { Cookie: session, 'X-Gateway-Admin': '1' })
+    assert.equal(event.status, 200)
+    assert.equal(event.endpoint, path)
+    assert(!('upstream' in event))
+    assert(!('failure' in event))
+  }
   assert.equal(report(db, 1, id).summary[0].requests, 2)
+  db.exec("INSERT INTO endpoints VALUES ('/v1/chat/completions',1,0)")
+  const denied = await send('/v1/chat/completions', payload)
+  assert.equal(denied.failure, 'endpoint_denied')
+  assert(!('upstream' in denied))
+  assert.equal(report(db, 1, id).summary[0].requests, 3)
+  const audio = await send('/v1/audio/speech', JSON.stringify({ model: 'demo' }))
+  assert.equal(audio.model, 'demo')
+  assert.equal(audio.stream, false)
+  assert(!('inputTokens' in audio))
+  assert(!('costUsd' in audio))
+  db.exec("INSERT INTO model_prices VALUES ('demo',0,0)")
+  db.exec('DELETE FROM endpoints')
+  assert.equal((await send('/v1/chat/completions', payload)).costUsd, 0)
   assert(!JSON.stringify(logs).includes(key))
   assert.doesNotMatch(JSON.stringify(logs), /never-log|not-for-logs|provider-secret-response|forged/)
 })
@@ -473,8 +523,8 @@ test('IP logging follows one proxy hop without a configured IP and can be disabl
       [null, '127.0.0.1']
     ]) {
       await fetch(base + '/', { headers: header ? { 'X-Forwarded-For': header } : {} })
-      assert.equal(events.at(-1).clientIp, enabled ? expected : null)
-      assert.equal(events.at(-1).peerIp, enabled ? '127.0.0.1' : null)
+      assert.equal(events.at(-1).clientIp, enabled ? expected : undefined)
+      assert.equal(events.at(-1).peerIp, enabled ? '127.0.0.1' : undefined)
     }
     // Linux loopback supports different source addresses without interface aliases.
     if (enabled && process.platform === 'linux') {
