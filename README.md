@@ -2,6 +2,10 @@
 
 A single-instance OpenAI-compatible gateway with a Vue admin console. The gateway serves selected inference routes with bearer authentication. POST requests require a model. The console at `/admin` manages inference keys, upstreams, routing and usage.
 
+## Older Docker hosts with an external reverse proxy
+
+If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.8.1-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
+
 ## Endpoint access
 
 Use [gateway.conf.example](gateway.conf.example) with the bundled Nginx. Replace the example hostname, TLS paths and documentation-only admin address with your real values. Replace old wildcard locations. Keep port 8080 private and restrict direct access to vLLM. This config assumes Nginx sees the real client address. If another proxy sits in front, enforce LAN access there and restrict direct origin access. Never allow the proxy address as a substitute for the client network.
@@ -15,7 +19,7 @@ Use [gateway.conf.example](gateway.conf.example) with the bundled Nginx. Replace
 
 ## Upgrade from 1.5.4
 
-1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.8.0`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
+1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.8.1`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
 2. Use the Nginx config above with your existing TLS paths and trusted admin network. Run `docker compose up -d llmp`.
 3. Open `https://your-host/admin`. Sign in with the credentials in the mounted file. If they are missing, short or the old default, enter the one-time code from the container logs and create an administrator. This code expires after 30 minutes or a restart. Restrict access to the logs. A UI-created administrator persists in SQLite and takes precedence over the environment.
 4. Choose **API keys → Import existing key** and paste your client key. The browser sends only its hash. Existing clients receive 401 until import. Test an inference call and check Usage. No JWT signing secret is needed.
