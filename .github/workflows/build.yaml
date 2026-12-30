@@ -41,3 +41,28 @@ jobs:
         run: |
           docker run --rm llm-proxy:ci nginx -t
           docker run --rm --network none -v "$PWD/test:/app/test:ro" llm-proxy:ci node --test test/gateway.test.cjs
+          docker run --rm --network none -v "$PWD/gateway.conf.example:/etc/nginx/conf.d/gateway.conf:ro" llm-proxy:ci sh -ec '
+            dir=/etc/letsencrypt/live/llm.example.com
+            mkdir -p "$dir"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=llm.example.com -keyout "$dir/privkey.pem" -out "$dir/fullchain.pem"
+            nginx -t
+            nginx
+            START_NGINX=false AUTH_USERNAME=ci AUTH_PASSWORD="$(openssl rand -hex 24)" node dist/index.js &
+            curl --retry 5 --retry-connrefused --fail --silent http://127.0.0.1:8080/
+            check() {
+              status=$(curl -ksS --resolve llm.example.com:443:127.0.0.1 -o /dev/null -w "%{http_code}" -X "$1" "https://llm.example.com$2")
+              echo "$1 $2 -> $status"
+              test "$status" = "$3"
+            }
+            check GET /admin 403
+            check GET /api/keys 403
+            check GET /metrics 404
+            check POST /v1/other 404
+            check GET /v1/chat/completions 405
+            check POST /v1/models 405
+            check POST /v1/audio/transcriptions 401
+            check POST /pooling 404
+            check GET /v1/models 401
+            check POST /v1/chat/completions 401
+            check POST /scale_elastic_ep 404
+          '

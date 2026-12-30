@@ -110,7 +110,9 @@ test('fragmented SSE with usage and missing usage', () => {
 
 test('admin, import, routing, billing and live revocation', async (t) => {
   const dir = temp(t)
-  let headers, path
+  let headers,
+    path,
+    streaming = false
   const upstream = await listen(
     t,
     createServer((req, res) => {
@@ -118,11 +120,11 @@ test('admin, import, routing, billing and live revocation', async (t) => {
       path = req.url
       res.setHeader('Content-Type', 'application/json')
       if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'alpha' }, { id: 'beta' }] }))
-      if (req.url.endsWith('error')) {
+      if (req.url.endsWith('/completions') && !req.url.includes('/chat/')) {
         res.statusCode = 429
         return res.end('private')
       }
-      if (req.url.endsWith('stream')) {
+      if (streaming) {
         res.setHeader('Content-Type', 'text/event-stream')
         return res.end('data: {"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\ndata: [DONE]\n\n')
       }
@@ -192,8 +194,10 @@ test('admin, import, routing, billing and live revocation', async (t) => {
   assert.equal(path, '/v1/chat/completions')
   assert.equal(headers.authorization, 'Bearer ' + secret)
   assert(!headers.cookie)
-  assert.match(await call('/v1/stream', 200, { model: 'alpha', stream: true }, key), /DONE/)
-  await call('/v1/error', 429, { model: 'alpha' }, key)
+  streaming = true
+  assert.match(await call('/v1/chat/completions', 200, { model: 'alpha', stream: true }, key), /DONE/)
+  streaming = false
+  await call('/v1/completions', 429, { model: 'alpha' }, key)
   const { summary } = await call('/api/analytics?id=' + id, 200)
   assert.equal(summary[0].requests, 3)
   assert.equal(summary[0].errors, 1)
@@ -258,4 +262,101 @@ test('the entrypoint reads mounted credentials before registering auth', async (
   assert.match(cookie, /Secure/)
   assert.match(cookie, /SameSite=Strict/)
   assert.equal((await fetch(base + '/api/keys', { headers: { cookie } })).status, 403)
+})
+
+test('endpoint permissions, unversioned routing, speech output and multipart input', async (t) => {
+  const dir = temp(t)
+  let last,
+    calls = 0
+  const sound = Buffer.from([0, 255, 19, 0, 200])
+  const origin = await listen(
+    t,
+    createServer(async (req, res) => {
+      if (req.method === 'GET') return res.end('{"data":[{"id":"voice"}]}')
+      calls++
+      last = req.url
+      if (last === '/v1/audio/speech') {
+        res.setHeader('Content-Type', 'audio/wav')
+        return res.end(sound)
+      }
+      if (last.startsWith('/v1/audio/')) {
+        const body = await new Response(req, { headers: req.headers }).formData()
+        assert.deepEqual(Buffer.from(await body.get('file').arrayBuffer()), sound)
+        assert.equal(body.get('model'), 'voice')
+        assert.equal(body.get('language'), 'en')
+        assert.equal(req.headers.authorization, 'Bearer provider')
+        assert(!req.headers.cookie)
+      }
+      res.end('ok')
+    })
+  )
+  const password = randomBytes(24).toString('hex')
+  const env = { DATA_DIR: dir, TARGET_URLS: origin + '/v1|provider', AUTH_USERNAME: 'owner', AUTH_PASSWORD: password }
+  const { app, db, refresh } = createApp(env)
+  t.after(() => db.close())
+  await refresh()
+  const url = await listen(t, createServer(app))
+  const key = generateKey()
+  addKey(db, key, { username: 'tester', models: ['voice'] })
+  const headers = { 'Content-Type': 'application/json', 'X-Gateway-Admin': '1' }
+  const post = (path, data, h) => fetch(url + path, { method: 'POST', headers: h, body: JSON.stringify(data) })
+  const login = await post('/auth/login', { username: 'owner', password }, headers)
+  const admin = { ...headers, cookie: login.headers.get('set-cookie').split(';')[0] }
+  const client = { ...headers, Authorization: 'Bearer ' + key }
+  const send = (path, data = { model: 'voice' }) => post(path, data, client)
+  const policy = (path, enabled, scope = 0) => post('/api/endpoints', { path, enabled, scope }, admin)
+  const settings = await (await fetch(url + '/api/endpoints', { headers: admin })).json()
+  assert.equal(settings.filter((e) => e.enabled).length, 6)
+  assert.equal((await post('/api/endpoints', { path: '/pooling', enabled: true }, client)).status, 401)
+  for (const path of [
+    '/v1/responses/id/cancel',
+    '/v1/completions/render',
+    '/metrics',
+    '/scale_elastic_ep',
+    '/v1/other',
+    '/invocations'
+  ]) {
+    assert.equal((await send(path)).status, 404)
+    assert.equal((await policy(path, true)).status, 400)
+  }
+  assert.equal((await send('/pooling')).status, 404)
+  assert.equal((await send('/v1/models')).status, 404)
+  assert.equal((await fetch(url + '/v1/models', { method: 'HEAD', headers: client })).status, 404)
+  assert.equal((await send('/v1/chat/completions/')).status, 404)
+  assert.equal((await policy('/pooling', true)).status, 204)
+  assert.equal((await post('/pooling', { model: 'voice' }, headers)).status, 401)
+  assert.equal((await send('/pooling')).status, 200)
+  assert.equal(last, '/pooling')
+  assert.equal((await policy('/pooling', false, 1)).status, 204)
+  assert.equal((await send('/pooling')).status, 403)
+  assert.equal((await policy('/v1/models', false)).status, 204)
+  assert.equal((await fetch(url + '/v1/models', { headers: client })).status, 404)
+  await policy('/v1/responses', true)
+  assert.equal((await send('/v1/responses', { model: 'voice', previous_response_id: 'x' })).status, 400)
+  const tts = await send('/v1/audio/speech')
+  assert.equal(tts.headers.get('content-type'), 'audio/wav')
+  assert.deepEqual(Buffer.from(await tts.arrayBuffer()), sound)
+  const form = new FormData()
+  form.set('language', 'en')
+  form.set('file', new Blob([sound], { type: 'audio/wav' }), 'speech.wav')
+  form.set('model', 'voice')
+  const upload = (path) =>
+    fetch(url + path, { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: form })
+  for (const path of ['/v1/audio/transcriptions', '/v1/audio/translations']) {
+    assert.equal((await upload(path)).status, 200)
+    assert.equal(last, path)
+  }
+  form.set('model', 'other')
+  assert.equal((await upload('/v1/audio/transcriptions')).status, 403)
+  form.append('model', 'voice')
+  assert.equal((await upload('/v1/audio/transcriptions')).status, 400)
+  assert.equal(calls, 4)
+  const restart = createApp(env)
+  t.after(() => restart.db.close())
+  const second = await listen(t, createServer(restart.app))
+  assert.equal((await fetch(second + '/v1/models', { headers: client })).status, 404)
+  assert.equal(
+    (await fetch(second + '/pooling', { method: 'POST', headers: client, body: '{"model":"voice"}' })).status,
+    403
+  )
 })

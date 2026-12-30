@@ -18,7 +18,7 @@ export function createApp(env: NodeJS.ProcessEnv) {
     })
     next()
   })
-  app.use(express.json({ limit: env.PAYLOAD_LIMIT || '1mb' }))
+  app.use(['/api', '/auth', '/nginx'], express.json({ limit: env.PAYLOAD_LIMIT || '1mb' }))
   app.use(cookieParser())
   app.use('/static/assets', express.static(path.join(__dirname, 'static/assets')))
   app.get('/favicon.ico', (_, res) => res.sendStatus(204))
@@ -62,10 +62,10 @@ export function createApp(env: NodeJS.ProcessEnv) {
   })
   const nginx = new NginxController({ app, requestHandlers: [admin] })
   if (env.ENABLE_NGINX_ADMIN === 'true') nginx.registerRoutes()
-  const refresh = gateway(app, db, env.TARGET_URLS ?? '', admin, vault(dir))
+  const refresh = gateway(app, db, env.TARGET_URLS ?? '', admin, vault(dir), env.PAYLOAD_LIMIT || '1mb')
   const errors: express.ErrorRequestHandler = (err, req, res, next) => {
     if (res.headersSent) return next(err)
-    res.sendStatus(err.status === 413 ? 413 : err.status === 400 ? 400 : 500)
+    res.sendStatus(err.status === 413 ? 413 : err.status === 415 ? 415 : err.status === 400 ? 400 : 500)
   }
   app.use(errors)
   return { app, db, refresh, nginx }

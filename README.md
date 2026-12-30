@@ -1,11 +1,22 @@
-# LLM Proxy 1.7
+# LLM Proxy 1.8
 
-A single-instance OpenAI-compatible gateway with a Vue admin console. The gateway handles authenticated `GET /v1/models` and JSON `POST /v1/*` requests containing a model. The console at `/admin` manages inference keys, upstreams, routing and usage.
+A single-instance OpenAI-compatible gateway with a Vue admin console. The gateway serves selected inference routes with bearer authentication. POST requests require a model. The console at `/admin` manages inference keys, upstreams, routing and usage.
+
+## Endpoint access
+
+Use [gateway.conf.example](gateway.conf.example) with the bundled Nginx. Replace the example hostname, TLS paths and documentation-only admin address with your real values. Replace old wildcard locations. Keep port 8080 private and restrict direct access to vLLM. This config assumes Nginx sees the real client address. If another proxy sits in front, enforce LAN access there and restrict direct origin access. Never allow the proxy address as a substitute for the client network.
+
+**Endpoints** applies live switches to the gateway and lets individual servers further restrict them. Changes persist in SQLite. Enabled routes still need a bearer key. Server restrictions apply to the selected destination and do not reroute traffic. Disabling model listing does not restrict model use. Use the key's allowed models for that.
+
+- Enabled initially are GET /v1/models and POST /v1/chat/completions, /v1/completions, /v1/audio/speech, /v1/audio/transcriptions and /v1/audio/translations.
+- Other listed inference routes including pooling, tokenization, embeddings, messages, stateless responses and batch chat are opt-in. The gateway does not expose control endpoints, stored response retrieval, cancellation or operational diagnostics.
+- Transcription and translation require multipart/form-data with a single model and file. The gateway buffers up to 50 MiB per upload. Other requests use JSON with the configured PAYLOAD_LIMIT. Root routes such as /pooling use the provider base without a trailing /v1. Specify the provider API base, not the individual endpoint.
+- Before upgrading from 1.7, check for clients using other routes. Unknown paths return 404 and there is no wildcard passthrough. The example allows only supported paths through to the gateway. Do not use the expanded config with older releases.
 
 ## Upgrade from 1.5.4
 
-1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.7.1`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
-2. In your mounted Nginx config, expand the old admin location to `location ~ ^/(admin|keys|auth|nginx|api|static)(/|$) {`. Keep your IP allowlist, TLS and inference routes. Run `docker compose up -d llmp`.
+1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.8.0`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
+2. Use the Nginx config above with your existing TLS paths and trusted admin network. Run `docker compose up -d llmp`.
 3. Open `https://your-host/admin`. Sign in with the credentials in the mounted file. If they are missing, short or the old default, enter the one-time code from the container logs and create an administrator. This code expires after 30 minutes or a restart. Restrict access to the logs. A UI-created administrator persists in SQLite and takes precedence over the environment.
 4. Choose **API keys → Import existing key** and paste your client key. The browser sends only its hash. Existing clients receive 401 until import. Test an inference call and check Usage. No JWT signing secret is needed.
 
@@ -17,7 +28,7 @@ For uninterrupted access, stage the new container with its own private admin URL
 - **First startup** seeds servers in order from comma-separated `TARGET_URLS` entries such as `https://host.example/v1|provider-key`. Later changes are made in the UI. An empty list is valid. After verifying migration you can remove `TARGET_URLS` from the new environment. Provider credentials are encrypted with AES-256-GCM using `data/providers.key`. Protect that file and the database together. Access to both permits decryption. A URL change requires clearing or re-entering the credential.
 - **Model routes** override automatic discovery. Models refresh every minute. For duplicate IDs the last enabled match wins. Unknown models use the first enabled server, matching the legacy fallback. Pin sensitive models explicitly. A disabled pinned server returns 503. Reassign or remove its routes before deleting it.
 - **API keys** supports multiple keys per owner. Save a new secret immediately. Leave the model list empty for full access and the rate limit blank for unlimited requests. Limits use per-process one-minute windows including model listing. Revocation blocks subsequent requests immediately. Admin sessions expire after eight hours or a restart. The old `/auth/token` endpoint is retired.
-- **Usage** shows accepted inference requests, HTTP status, duration, provider-reported token counts and estimated USD cost. For streamed chat, request `stream_options.include_usage` when supported by your provider. Missing usage is unknown. Only requests with both token counts and both configured rates have a cost estimate. Estimates exclude cache discounts and provider-specific fees. Rates are applied when the request runs. Model discovery, authentication failures and policy denials are excluded. No prompts or responses are stored. History stays on disk until you manage retention. Back up the whole data directory while stopped, including the encryption key.
+- **Usage** shows accepted inference requests, HTTP status, duration, provider-reported token counts and estimated USD cost. For streamed chat, request `stream_options.include_usage` when supported by your provider. Missing usage is unknown. Only requests with both token counts and both configured rates have a cost estimate. Estimates exclude cache discounts and provider-specific fees. Rates are applied when the request runs. Model discovery, authentication failures and globally blocked endpoints are excluded. Upstream-specific denials count as errors. No prompts or responses are stored. History stays on disk until you manage retention. Back up the whole data directory while stopped, including the encryption key.
 
 ## Local development
 
