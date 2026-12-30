@@ -7,6 +7,10 @@ const signed = ref(false),
   busy = ref(false),
   error = ref(''),
   notice = ref('')
+const setup = ref(false),
+  ready = ref(false),
+  importing = ref(false),
+  existing = ref('')
 const login = ref({}),
   keys = ref([]),
   providers = ref([]),
@@ -33,6 +37,8 @@ const date = (n) => new Date(n).toLocaleString()
 function reset() {
   signed.value = false
   issued.value = ''
+  existing.value = ''
+  importing.value = false
   draft.value = {}
   server.value = {}
   route.value = {}
@@ -64,6 +70,7 @@ async function load() {
   providers.value = data.providers
   routes.value = data.routes
   stats.value = await api('/api/analytics?days=' + days.value + '&id=' + filter.value)
+  if (!signed.value && !keys.value.length) tab.value = providers.value.length || location.pathname === '/keys' ? 1 : 2
   signed.value = true
 }
 async function run(action) {
@@ -80,17 +87,24 @@ async function run(action) {
     busy.value = false
   }
 }
-onMounted(() =>
-  run().then(() => {
-    if (error.value === 'Please sign in.') error.value = ''
-  })
-)
+onMounted(async () => {
+  try {
+    const status = await api('/auth/status')
+    setup.value = status.setup
+    if (status.signed) await load()
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    ready.value = true
+  }
+})
 async function logout() {
   await api('/auth/logout', {})
   reset()
 }
 async function signIn() {
-  await api('/auth/login', login.value)
+  await api(setup.value ? '/auth/setup' : '/auth/login', login.value)
+  setup.value = false
   login.value = {}
 }
 async function copyKey() {
@@ -101,21 +115,37 @@ async function copyKey() {
     error.value = 'Select the key and copy it manually.'
   }
 }
+function toggleImport() {
+  existing.value = ''
+  importing.value = !importing.value
+  if (importing.value && !draft.value.username) draft.value.username = 'Personal'
+  error.value = ''
+  notice.value = ''
+}
 async function issue() {
   const { username, rpm, expires, models } = draft.value
-  issued.value = (
-    await api('/api/keys', {
-      username,
-      rpm: rpm || 0,
-      expires: expires ? Date.parse(expires) : null,
-      models: models
-        ? models
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : []
-    })
-  ).key
+  const options = {
+    username,
+    rpm: rpm || 0,
+    expires: expires ? Date.parse(expires) : null,
+    models: models
+      ? models
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+  }
+  if (importing.value) {
+    const token = existing.value.trim().replace(/^Bearer\s+/i, '')
+    existing.value = ''
+    if (!/^[a-zA-Z0-9._~+/-]{32,8192}={0,2}$/.test(token)) throw Error('Paste the complete client key.')
+    if (!window.crypto?.subtle) throw Error('Open the console over HTTPS to import a key.')
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
+    const hash = Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('')
+    await api('/api/keys/import', { ...options, hash })
+    importing.value = false
+    notice.value = 'Existing key imported. Your clients can keep using it.'
+  } else issued.value = (await api('/api/keys', options)).key
   draft.value = {}
 }
 function remove(path, message) {
@@ -138,11 +168,11 @@ async function saveRoute() {
   route.value = {}
 }
 function viewUsage(id) {
-  filter.value=id
+  filter.value = id
   switchTo(0)
 }
-function editServer(p,event){
-  server.value={...p}
+function editServer(p, event) {
+  server.value = { ...p }
   event.target.closest('section').scrollIntoView()
 }
 function switchTo(i) {
@@ -150,6 +180,7 @@ function switchTo(i) {
     if (!confirm('Leave this page? You will not be able to see the new key again.')) return
     issued.value = ''
   }
+  existing.value = ''
   tab.value = i
   error.value = ''
   notice.value = ''
@@ -165,12 +196,26 @@ function switchTo(i) {
     </div>
   </header>
   <main>
-    <form class="login panel" v-if="!signed" @submit.prevent="run(signIn)">
+    <form class="login panel" v-if="ready && !signed" @submit.prevent="run(signIn)">
       <small>Gateway administration</small>
-      <h1>Sign in</h1>
+      <h1>{{ setup ? 'Create administrator' : 'Sign in' }}</h1>
+      <template v-if="setup">
+        <p>Enter the one-time setup code from the container logs. It expires after 30 minutes.</p>
+        <label
+          >Setup code<input type="password" required v-model.trim="login.code" autocomplete="one-time-code"
+        /></label>
+      </template>
       <label>Username<input required autocomplete="username" v-model="login.username" /></label>
-      <label>Password<input required type="password" autocomplete="current-password" v-model="login.password" /></label>
-      <button class="primary" :disabled="busy">Sign in</button>
+      <label
+        >Password<input
+          required
+          type="password"
+          :autocomplete="setup ? 'new-password' : 'current-password'"
+          :minlength="setup ? 12 : 1"
+          :placeholder="setup ? 'At least 12 characters' : ''"
+          v-model="login.password"
+      /></label>
+      <button class="primary" :disabled="busy">{{ setup ? 'Create administrator' : 'Sign in' }}</button>
     </form>
     <nav v-if="signed">
       <button v-for="(label, i) in tabs" :key="label" :class="{ active: tab === i }" @click="switchTo(i)">
@@ -267,7 +312,19 @@ function switchTo(i) {
           ><button @click="copyKey">Copy key</button><button @click="issued = ''">Done</button>
         </div>
         <form v-else class="panel" @submit.prevent="run(issue)">
-          <h2>Create an inference key</h2>
+          <div class="bar">
+            <h2>{{ importing ? 'Import an existing key' : 'Create an inference key' }}</h2>
+            <button type="button" @click="toggleImport">
+              {{ importing ? 'Create a new key' : 'Import existing key' }}
+            </button>
+          </div>
+          <template v-if="importing">
+            <p>
+              Paste the key your client already uses. Only its hash is sent to the gateway. This grants inference access
+              only.
+            </p>
+            <label>Existing API key<input type="password" autocomplete="off" v-model="existing" required /></label>
+          </template>
           <div class="grid">
             <label
               >Owner or label<input required maxlength="100" v-model.trim="draft.username" placeholder="Name"
@@ -280,7 +337,7 @@ function switchTo(i) {
             /></label>
             <label>Expires locally<input type="datetime-local" v-model="draft.expires" /></label>
           </div>
-          <button class="primary" :disabled="busy">Create key</button>
+          <button class="primary" :disabled="busy">{{ importing ? 'Import key' : 'Create key' }}</button>
         </form>
         <h2>Issued keys</h2>
         <p v-if="!keys.length">No keys yet.</p>
@@ -296,11 +353,7 @@ function switchTo(i) {
             {{ k.models.join(', ') || 'All models' }} · {{ k.rpm ? k.rpm + ' RPM' : 'Unlimited' }} ·
             {{ k.expires ? 'Expires ' + date(k.expires) : 'No expiry' }}
           </p>
-          <button
-            @click="viewUsage(k.id)"
-          >
-            View usage
-          </button>
+          <button @click="viewUsage(k.id)">View usage</button>
         </article>
       </section>
       <section v-if="tab === 2">
@@ -323,6 +376,7 @@ function switchTo(i) {
           <button class="primary" :disabled="busy">{{ server.id ? 'Save changes' : 'Add server' }}</button>
           <button v-if="server.id" type="button" @click="server = {}">Cancel</button>
         </form>
+        <button v-if="providers.length && !keys.length" @click="switchTo(1)">Continue to API keys</button>
         <h2>Configured servers</h2>
         <p>The first enabled server receives requests for unknown models. A test fetches its model list.</p>
         <p v-if="!providers.length">Add a server to start routing requests.</p>
@@ -336,11 +390,7 @@ function switchTo(i) {
             <summary>Show models</summary>
             <p>{{ p.models.join(', ') }}</p>
           </details>
-          <button
-            @click="editServer(p,$event)"
-          >
-            Edit
-          </button>
+          <button @click="editServer(p, $event)">Edit</button>
           <button
             @click="
               run(async () => {

@@ -1,7 +1,7 @@
 import express from 'express'
 import path from 'node:path'
 import cookieParser from 'cookie-parser'
-import { addKey, generateKey, openStore, report } from './store'
+import { addKey, addKeyHash, generateKey, openStore, report } from './store'
 import { registerAdmin } from './utils/auth'
 import { gateway } from './controllers/llm'
 import { vault } from './providers'
@@ -24,9 +24,17 @@ export function createApp(env: NodeJS.ProcessEnv) {
   app.get('/favicon.ico', (_, res) => res.sendStatus(204))
   app.get('/', (_, res) => res.send('LLM Proxy'))
   app.get(['/admin', '/keys'], (_, res) => res.sendFile(path.join(__dirname, 'static', 'index.html')))
-  const admin = registerAdmin(app, env)
   const dir = env.DATA_DIR || './data'
   const db = openStore(dir)
+  const admin = registerAdmin(app, env, db)
+  app.post('/api/keys/import', admin, (req, res) => {
+    try {
+      const id = addKeyHash(db, req.body.hash, req.body)
+      res.status(201).json({ id })
+    } catch {
+      res.status(400).json({ error: 'Check the key and settings. Existing or revoked keys cannot be imported again.' })
+    }
+  })
   app.get('/api/keys', admin, (_, res) => {
     const keys = db
       .prepare('SELECT id,username,created,revoked,expires,rpm,models FROM keys ORDER BY created DESC')

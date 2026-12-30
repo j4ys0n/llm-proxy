@@ -4,41 +4,12 @@ A single-instance OpenAI-compatible gateway with a Vue admin console. The gatewa
 
 ## Upgrade from 1.5.4
 
-Keep the running instance in place while preparing a **separate deployment directory**. Back up the original Compose file, environment, certificates, Nginx configuration and data. Use a copy of the mounted directories for the new instance. Keep the original image available for rollback.
+1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.7.1`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
+2. In your mounted Nginx config, expand the old admin location to `location ~ ^/(admin|keys|auth|nginx|api|static)(/|$) {`. Keep your IP allowlist, TLS and inference routes. Run `docker compose up -d llmp`.
+3. Open `https://your-host/admin`. Sign in with the credentials in the mounted file. If they are missing, short or the old default, enter the one-time code from the container logs and create an administrator. This code expires after 30 minutes or a restart. Restrict access to the logs. A UI-created administrator persists in SQLite and takes precedence over the environment.
+4. Choose **API keys → Import existing key** and paste your client key. The browser sends only its hash. Existing clients receive 401 until import. Test an inference call and check Usage. No JWT signing secret is needed.
 
-1. In the new directory, use this release's Compose file. Copy your existing `.env`, including `TARGET_URLS`. Set `AUTH_USERNAME` and a fresh, unique `AUTH_PASSWORD` of at least 12 characters. Remove `JWT_SECRET`. The gateway no longer signs or verifies JWTs. Leave `COOKIE_SECURE` enabled on HTTPS. The Compose file mounts `.env` read-only. Explicit process variables take precedence.
-2. Create the directories and pull the published image.
-
-   ```sh
-   mkdir -p data nginx certs
-   chmod 700 data
-   chmod 600 .env
-   docker compose pull llmp
-   ```
-
-3. Import each existing **client** bearer key once. Do this locally on the Docker host, before switching traffic. Use a descriptive label. The prompt hides input. Paste only the token, without the word Bearer.
-
-   ```sh
-   bash scripts/import-key "personal"
-   ```
-
-   The command starts a one-off container without publishing ports. It reads the key from stdin and stores its SHA-256 digest in the mounted database. It never grants admin rights. Keys must be unique, high-entropy strings. Import only keys you recognize. Anyone holding the same string can use it until revoked. No other JWT is trusted, even if signed with the old secret. If you used 1.6.1, import its active keys individually too. Its CSV history and JSON files are not loaded. Keep old plaintext backups private.
-
-4. Update the **mounted** Nginx configuration. The template in `src/static/nginx-server-template.conf` does not overwrite existing files. Keep the existing TLS certificate paths and public inference location. Replace the old admin location matcher with the following line, preserving your trusted IP allowlist and final `deny all;` inside the block.
-
-   ```nginx
-   location ~ ^/(admin|keys|auth|nginx|api|static)(/|$) {
-   ```
-
-   Use `proxy_pass http://127.0.0.1:8080;` inside both locations. Remove wildcard CORS headers. Avoid logging request bodies or authorization headers. Validate before switching. For a new installation, provide a certificate and render the template with your hostname and explicit admin allow rules. A blank allowlist denies all admin access through Nginx.
-
-   ```sh
-   docker compose run --rm --no-deps llmp nginx -t
-   docker compose run --rm --no-deps -p 127.0.0.1:18080:8080 llmp
-   ```
-
-5. Test on the Docker host at `http://localhost:18080/admin` or via an SSH tunnel to that loopback port. Use HTTPS for remote access. Check the upstream list, test connections and verify an existing client against `http://localhost:18080/v1`. Verify usage after an inference call. Stop the temporary container before the cutover.
-6. Stop the old instance, then use `docker compose up -d llmp` in the new directory. Compose publishes 443 and binds 8080 to host loopback only. Verify HTTPS, the old key, streaming and a new key. If rollback is required, stop the new service and restore the **original** Compose project and files. Restrict access to the old deployment because its default authentication may still be active. Keys created in 1.7 will not work on 1.5.4.
+For uninterrupted access, stage the new container with its own private admin URL and import before switching traffic. The optional CLI importer remains available via `bash scripts/import-key personal`. Retain your previous Compose and Nginx files for rollback.
 
 ## Console
 
