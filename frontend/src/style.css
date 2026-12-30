@@ -205,3 +205,18 @@ summary {
     font-size: 13px;
   }
 }
+.endpoint {
+  border-top: 1px solid #e6ebee;
+  padding: 12px 0;
+}
+.endpoint .route {
+  font:
+    14px/1.7 ui-monospace,
+    monospace;
+  color: #526477;
+}
+.endpoint button[aria-checked='true'] {
+  color: #006754;
+  background: #dbf5ed;
+  border-color: #a8dfcb;
+}

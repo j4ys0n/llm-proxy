@@ -1,7 +1,19 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import './style.css'
-const tabs = ['Usage', 'API keys', 'Upstreams', 'Model routes']
+const tabs = ['Usage', 'API keys', 'Upstreams', 'Model routes', 'Endpoints']
+const endpoints = ref([])
+const scope = ref(0)
+function endpointEnabled(e) {
+  return scope.value === 0 ? e.enabled : e.enabled && !e.excluded.includes(scope.value)
+}
+function toggleEndpoint(e) {
+  const enabled = !endpointEnabled(e)
+  run(async () => {
+    await api('/api/endpoints', { path: e.path, scope: scope.value, enabled })
+    notice.value = e.path + (enabled ? ' enabled.' : ' disabled.')
+  })
+}
 const tab = ref(location.pathname === '/keys' ? 1 : 0)
 const signed = ref(false),
   busy = ref(false),
@@ -43,6 +55,8 @@ function reset() {
   server.value = {}
   route.value = {}
   login.value = {}
+  scope.value = 0
+  endpoints.value = []
   keys.value = []
   providers.value = []
   routes.value = []
@@ -69,6 +83,8 @@ async function load() {
   const data = await api('/api/providers')
   providers.value = data.providers
   routes.value = data.routes
+  if (!providers.value.some((p) => p.id === scope.value)) scope.value = 0
+  endpoints.value = await api('/api/endpoints')
   stats.value = await api('/api/analytics?days=' + days.value + '&id=' + filter.value)
   if (!signed.value && !keys.value.length) tab.value = providers.value.length || location.pathname === '/keys' ? 1 : 2
   signed.value = true
@@ -229,6 +245,44 @@ function switchTo(i) {
         <h1>{{ tabs[tab] }}</h1>
         <button @click="run()" :disabled="busy">{{ busy ? 'Loading…' : 'Refresh' }}</button>
       </div>
+      <section v-if="tab === 4">
+        <div class="panel">
+          <label
+            >Apply changes to
+            <select v-model="scope" :disabled="busy" @change="notice = ''">
+              <option :value="0">Entire gateway</option>
+              <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.base }}</option>
+            </select>
+          </label>
+          <p v-if="!scope">
+            Enabled endpoints require an inference key. Changes apply immediately to all servers unless restricted
+            below. Enable only what your clients use.
+          </p>
+          <p v-else>
+            Restrict this server further. A disabled gateway endpoint cannot be enabled here. Model discovery controls
+            listing only.
+          </p>
+          <div v-for="e in endpoints" :key="e.path" class="bar endpoint">
+            <div>
+              <strong>{{ e.label }}</strong>
+              <div class="route">{{ e.method }} {{ e.path }}</div>
+              <small v-if="!scope && e.excluded.length">Blocked on {{ e.excluded.length }} upstream(s)</small>
+            </div>
+            <button
+              role="switch"
+              :aria-label="e.path"
+              :aria-checked="endpointEnabled(e)"
+              :disabled="busy || (!!scope && !e.enabled)"
+              @click="toggleEndpoint(e)"
+            >
+              {{ scope && !e.enabled ? 'Off globally' : endpointEnabled(e) ? 'Enabled' : 'Disabled' }}
+            </button>
+          </div>
+        </div>
+        <p>
+          Only listed inference routes can be enabled. Diagnostics, server controls and response retrieval stay blocked.
+        </p>
+      </section>
       <section v-if="tab === 0">
         <div class="filters">
           <select aria-label="API key" v-model="filter" @change="run()">
