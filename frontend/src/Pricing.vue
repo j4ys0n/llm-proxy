@@ -37,9 +37,9 @@ function add() {
   requestAnimationFrame(() => document.getElementById('price-' + id)?.focus())
 }
 function edit(row, value) {
-  const rate = value === '' ? null : Number(value)
-  if (rate === row.rate) drafts.value.delete(row.model)
-  else drafts.value.set(row.model, { model: row.model, previous: row.rate, rate })
+  // Keep intermediate text like "0.0" intact while the user types the next digit.
+  if (value === String(row.rate ?? '')) drafts.value.delete(row.model)
+  else drafts.value.set(row.model, { model: row.model, previous: row.rate, value })
 }
 const pending = computed(() => rows.value.filter((r) => r.pending && r.rate !== null))
 const count = computed(() => pending.value.reduce((total, r) => total + r.pending, 0))
@@ -55,7 +55,12 @@ watch(
 )
 function save() {
   props.run(async () => {
-    const result = await props.api('/api/pricing/save', { rows: [...drafts.value.values()] })
+    const changes = [...drafts.value.values()].map(({ model, previous, value }) => ({
+      model,
+      previous,
+      rate: value === '' ? null : Number(value)
+    }))
+    const result = await props.api('/api/pricing/save', { rows: changes })
     drafts.value.clear()
     return (
       result.changes +
@@ -127,10 +132,11 @@ function backfill() {
                 min="0"
                 max="1000000000"
                 step="any"
+                inputmode="decimal"
                 :id="'price-' + row.model"
                 :aria-label="'Rate for ' + row.model"
                 :placeholder="row.split ? 'Route rates' : 'Unset'"
-                :value="drafts.has(row.model) ? drafts.get(row.model).rate : row.rate"
+                :value="drafts.has(row.model) ? drafts.get(row.model).value : row.rate"
                 @input="edit(row, $event.target.value)"
                 :disabled="busy"
               />

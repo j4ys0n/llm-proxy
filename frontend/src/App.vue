@@ -539,8 +539,24 @@ function switchTo(i) {
                 <option v-for="p in providers" :value="p.base">{{ p.base }}</option>
               </select></label
             >
-            <label>Input USD / million tokens<input type="number" min="0" step="any" v-model="route.input" /></label>
-            <label>Output USD / million tokens<input type="number" min="0" step="any" v-model="route.output" /></label>
+            <label
+              >Input USD / million tokens<input
+                type="number"
+                min="0"
+                step="any"
+                inputmode="decimal"
+                :value="route.input"
+                @input="route.input = $event.target.value"
+            /></label>
+            <label
+              >Output USD / million tokens<input
+                type="number"
+                min="0"
+                step="any"
+                inputmode="decimal"
+                :value="route.output"
+                @input="route.output = $event.target.value"
+            /></label>
           </div>
           <button class="primary" :disabled="busy">Save route</button>
         </form>
