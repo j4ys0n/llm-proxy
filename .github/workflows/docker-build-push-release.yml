@@ -65,6 +65,11 @@ jobs:
           tags: |
             type=raw,value=${{ steps.package-version.outputs.VERSION }}
 
+      - name: Build and verify the single-platform compatibility image
+        run: |
+          docker build --load --target bullseye -t "${{ steps.meta.outputs.tags }}-bullseye" .
+          bash scripts/test-bullseye "${{ steps.meta.outputs.tags }}-bullseye"
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
@@ -74,6 +79,9 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=local,src=/tmp/.buildx-cache
           cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+
+      - name: Publish verified Bullseye image
+        run: docker push "${{ steps.meta.outputs.tags }}-bullseye"
 
       - name: Move cache
         run: |
@@ -112,6 +120,9 @@ jobs:
           body: |
             ## Docker Image
             Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.package-version.outputs.VERSION }}
+
+            External proxy only (legacy Docker compatibility, Debian 11 past LTS):
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.package-version.outputs.VERSION }}-bullseye
 
             ## Pull Request Messages
             ${{ steps.pr-messages.outputs.PR_MESSAGES }}

@@ -37,6 +37,11 @@ jobs:
         run: |
           docker build -t llm-proxy:ci .
 
+      - name: Verify the Bullseye runtime
+        run: |
+          docker build --load --target bullseye -t llm-proxy:bullseye .
+          bash scripts/test-bullseye llm-proxy:bullseye
+
       - name: Verify packaged gateway and Nginx
         run: |
           docker run --rm llm-proxy:ci nginx -t

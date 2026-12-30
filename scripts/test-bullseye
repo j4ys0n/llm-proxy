@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+image=${1:?Specify the local Bullseye image}
+docker run --rm --network none "$image" sh -ec '
+  grep -q "^VERSION_CODENAME=bullseye$" /etc/os-release
+  test "$START_NGINX" = false
+  getconf GNU_LIBC_VERSION
+  node -e "console.log(process.version); require(\"node:sqlite\"); if (process.versions.node.split(\".\")[0] !== \"24\") process.exit(1)"
+'
+docker run --rm --network none -v "$PWD/test:/app/test:ro" "$image" node --test test/gateway.test.cjs
