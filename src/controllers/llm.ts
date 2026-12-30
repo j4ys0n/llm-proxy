@@ -30,7 +30,10 @@ export function gateway(
         [input, output].some((n) => n !== null && (!Number.isFinite(n) || n < 0))
       )
         return res.sendStatus(400)
-      db.prepare('INSERT OR REPLACE INTO routes VALUES (?,?,?,?)').run(model, base, input, output)
+      db.prepare('INSERT OR REPLACE INTO routes(model,provider) VALUES (?,?)').run(model, base)
+      // A pre-upgrade console may still send split rates while creating a route.
+      if (input !== null && output !== null)
+        db.prepare('INSERT OR IGNORE INTO model_prices VALUES (?,?,?)').run(model, input, output)
     }
     res.sendStatus(204)
   })
@@ -102,7 +105,7 @@ export function gateway(
       try {
         const route = db.prepare('SELECT * FROM routes WHERE model=?').get(model)
         // Freeze the price before waiting for the provider, even for long streams.
-        info.ratePerMillion = rateFor(db, model)
+        info.rates = rateFor(db, model)
         const active = providers.filter((p) => p.enabled)
         const p = route
           ? active.find((p) => p.base === route.provider)
@@ -157,15 +160,6 @@ export function gateway(
               yield chunk
             }
             meter.consume()
-            if (
-              info.ratePerMillion === null &&
-              route &&
-              typeof route.input === 'number' &&
-              typeof route.output === 'number' &&
-              meter.input !== null &&
-              meter.output !== null
-            )
-              info.cost = (meter.input * route.input + meter.output * route.output) / 1000000
           },
           res
         )

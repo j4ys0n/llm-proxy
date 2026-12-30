@@ -602,9 +602,13 @@ test('flat rates survive removal and preserve historical costs, including zero, 
     assert.equal(r.status, 200)
     await r.json()
   }
-  const save = (rate, previous) => post('/api/pricing/save', { rows: [{ model: 'alpha', rate, previous }] })
-  const backfill = (rate, pending, tokens) =>
-    post('/api/pricing/backfill', { rows: [{ model: 'alpha', rate, pending, tokens }] })
+  const pair = (inputRate, outputRate = inputRate) => ({ inputRate, outputRate })
+  const save = (rate, previous) =>
+    post('/api/pricing/save', { rows: [{ model: 'alpha', ...pair(rate), previous: pair(previous) }] })
+  const backfill = async (rate, pending, tokens) => {
+    const { estimate } = (await get('/api/pricing')).history[0]
+    return post('/api/pricing/backfill', { rows: [{ model: 'alpha', ...pair(rate), pending, tokens, estimate }] })
+  }
   const costs = () =>
     db
       .prepare('SELECT cost FROM usage ORDER BY rowid')
@@ -625,7 +629,9 @@ test('flat rates survive removal and preserve historical costs, including zero, 
   assert.equal((await save(0.5, null)).status, 200)
   assert.deepEqual(costs(), [null, null, null, null, null, 0, null, 0.005])
   const stats = await get('/api/pricing')
-  assert.deepEqual(stats.history, [{ model: 'alpha', requests: 8, pending: 4, tokens: 38, unmetered: 1 }])
+  assert.equal(stats.history[0].pending, 4)
+  assert.equal(stats.history[0].tokens, 38)
+  assert.equal(stats.history[0].unmetered, 1)
   assert.equal((await backfill(1, 4, 38)).status, 409)
   assert.equal((await backfill(0.5, 3, 35)).status, 409)
   assert.equal((await (await backfill(0.5, 4, 38)).json()).changes, 4)
@@ -633,7 +639,8 @@ test('flat rates survive removal and preserve historical costs, including zero, 
   assert.deepEqual(costs(), prior)
   const info = JSON.parse(db.prepare('SELECT details FROM usage WHERE started=2').get().details)
   assert.equal(info.requestId, 'kept')
-  assert.equal(info.ratePerMillion, 0.5)
+  assert.equal(info.inputRate, 0.5)
+  assert.equal(info.outputRate, 0.5)
   assert.ok(info.backfilledAt)
   assert.equal((await save(2, 0.5)).status, 200)
   assert.equal((await save(8, 0.5)).status, 409)
@@ -644,14 +651,47 @@ test('flat rates survive removal and preserve historical costs, including zero, 
   await infer()
   assert.equal((await save(null, 0)).status, 200)
   await infer()
+  const change = async (previous, inputRate, outputRate) =>
+    post('/api/pricing/save', { rows: [{ model: 'alpha', previous, inputRate, outputRate }] })
+  assert.equal((await change(pair(null), 0.02, null)).status, 400)
+  assert.equal((await change(pair(null), 0.02, 0.05)).status, 200)
+  await infer()
+  assert.equal(costs().at(-1), 0.00000026)
+  const history = (await get('/api/pricing')).history[0]
+  assert.equal(history.pending, 1)
+  assert.equal(history.estimate, 0.00000026)
+  assert.equal((await post('/api/pricing/backfill', { rows: [{ ...history, ...pair(0.02, 0.05) }] })).status, 200)
+  assert.deepEqual(costs().slice(-2), [0.00000026, 0.00000026])
+  assert.equal((await change(pair(0.02, 0.05), null, null)).status, 200)
+  await infer()
   await fetch(base + '/api/providers/1', { method: 'DELETE', headers })
   assert.equal((await get('/api/providers')).providers.length, 0)
   assert.equal((await get('/api/pricing')).history[0].pending, 1)
   await save(3, null)
   assert.equal((await backfill(3, 1, 10)).status, 200)
-  assert.deepEqual(costs(), [...prior, 0.00002, 0, 0.00003])
+  assert.deepEqual(costs(), [...prior, 0.00002, 0, 0.00000026, 0.00000026, 0.00003])
   const again = openStore(dir)
-  assert.equal(require('../dist/pricing').rateFor(again, 'alpha'), 3)
-  assert.equal(require('../dist/store').report(again, 1, id).summary[0].priced, 4)
+  assert.deepEqual(require('../dist/pricing').rateFor(again, 'alpha'), pair(3))
+  assert.equal(require('../dist/store').report(again, 1, id).summary[0].priced, 6)
   again.close()
+})
+
+test('1.10.0 single prices and prior route rates migrate once without repricing requests', (t) => {
+  const dir = temp(t)
+  const { DatabaseSync } = require('node:sqlite')
+  const old = new DatabaseSync(join(dir, 'gateway.sqlite'))
+  old.exec(`CREATE TABLE model_prices(model TEXT PRIMARY KEY, rate REAL NOT NULL);
+ INSERT INTO model_prices VALUES('flat',0.02);
+ CREATE TABLE routes(model TEXT PRIMARY KEY,provider TEXT,input REAL,output REAL);
+ INSERT INTO routes VALUES ('flat','old',1,2),('split','old',0.05,0.25);`)
+  old.close()
+  const { rateFor } = require('../dist/pricing')
+  const db = openStore(dir)
+  assert.deepEqual(rateFor(db, 'flat'), { inputRate: 0.02, outputRate: 0.02 })
+  assert.deepEqual(rateFor(db, 'split'), { inputRate: 0.05, outputRate: 0.25 })
+  db.exec("DELETE FROM model_prices WHERE model='split'")
+  db.close()
+  const reopened = openStore(dir)
+  assert.equal(rateFor(reopened, 'split'), null)
+  reopened.close()
 })

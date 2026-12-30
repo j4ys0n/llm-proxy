@@ -15,6 +15,8 @@ test('decimal prices survive individual keystrokes, saving, and reload', async (
     AUTH_PASSWORD: 'local-test-only',
     TARGET_URLS: 'http://127.0.0.1:1234/v1'
   })
+  db.exec(`INSERT INTO keys(id,username,hash) VALUES ('id','user','hash');
+    INSERT INTO usage(keyId,model,status,input,output) VALUES ('id','model-1',200,8,2)`)
   const server = app.listen(0, '127.0.0.1')
   await require('node:events').once(server, 'listening')
   t.after(() => {
@@ -37,27 +39,28 @@ test('decimal prices survive individual keystrokes, saving, and reload', async (
   for (const [i, value] of rates.entries()) {
     await field('Model ID').fill('model-' + i)
     await click('Add model')
-    const input = field('Rate for model-' + i)
+    const input = field('Input rate for model-' + i)
     // A single fill() hides bugs when re-rendering intermediate values such as 0.0.
     await input.pressSequentially(value, { delay: 30 })
     assert.equal(await input.inputValue(), value)
+    await field('Output rate for model-' + i).pressSequentially('0.05', { delay: 30 })
   }
   await click('Save rates')
   await page.getByText('7 rates saved', { exact: false }).waitFor()
   await page.reload()
   await click('Pricing')
   for (const [i, value] of rates.entries()) {
-    assert.equal(await field('Rate for model-' + i).inputValue(), String(Number(value)))
+    assert.equal(await field('Output rate for model-' + i).inputValue(), '0.05')
+    assert.equal(await field('Input rate for model-' + i).inputValue(), String(Number(value)))
   }
-  await field('Rate for model-0').clear()
+  await click('Backfill all eligible (1)')
+  await page.getByText('Review backfill · $0.00000026', { exact: true }).waitFor()
+  await click('Confirm backfill')
+  await page.getByText('Filled in 1 missing cost', { exact: false }).waitFor()
+  assert.equal(db.prepare('SELECT cost FROM usage').get().cost, 0.00000026)
+  await field('Input rate for model-0').clear()
+  await field('Output rate for model-0').clear()
   await click('Save rates')
   await page.getByText('1 rate saved', { exact: false }).waitFor()
   assert.equal(db.prepare('SELECT count(*) n FROM model_prices').get().n, 6)
-  await click('Model routes')
-  await field('Model ID').fill('model-0')
-  await page.locator('select').selectOption({ index: 0 })
-  await field('Input USD / million tokens').pressSequentially('0.02', { delay: 30 })
-  await field('Output USD / million tokens').pressSequentially('0.05', { delay: 30 })
-  await click('Save route')
-  await page.getByText('Input $0.02 · Output $0.05', { exact: false }).waitFor()
 })
