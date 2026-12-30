@@ -40,6 +40,17 @@ export function openStore(dir = process.env.DATA_DIR || './data') {
   // Existing usage records have no request details.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('usage') WHERE name='details'").get())
     db.exec('ALTER TABLE usage ADD COLUMN details TEXT')
+  // Preserve 1.10.0 flat prices as equal rates, then import older route prices
+  // only for models without an explicit price. Never touch historical usage.
+  if (db.prepare("SELECT 1 FROM pragma_table_info('model_prices') WHERE name='rate'").get()) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE model_prices RENAME TO flat_prices;
+      CREATE TABLE model_prices(model TEXT PRIMARY KEY,inputRate REAL NOT NULL CHECK(inputRate>=0),outputRate REAL NOT NULL CHECK(outputRate>=0));
+      INSERT INTO model_prices SELECT model,rate,rate FROM flat_prices;
+      INSERT OR IGNORE INTO model_prices SELECT model,input,output FROM routes WHERE input IS NOT NULL AND output IS NOT NULL;
+      DROP TABLE flat_prices;
+      COMMIT;`)
+  }
   return db
 }
 

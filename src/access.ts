@@ -3,6 +3,7 @@ import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { Express, Response } from 'express'
 import { Key } from './store'
+import type { Rates } from './pricing'
 import { Meter } from './usage'
 
 type Inference = {
@@ -10,7 +11,7 @@ type Inference = {
   stream: boolean
   meter?: Meter
   cost?: number
-  ratePerMillion?: number | null
+  rates?: Rates | null
   providerId?: number
   upstream?: string
   upstreamStatus?: number
@@ -72,8 +73,12 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
           : path === '/v1/embeddings'
             ? inputTokens
             : null)
-      if (usage?.ratePerMillion != null && totalTokens !== null && status >= 200 && status < 300) {
-        usage.cost = (totalTokens * usage.ratePerMillion) / 1_000_000
+      if (usage?.rates && status >= 200 && status < 300) {
+        const { inputRate, outputRate } = usage.rates
+        const output = outputTokens ?? (path === '/v1/embeddings' ? 0 : null)
+        if (inputRate === outputRate && totalTokens !== null) usage.cost = (totalTokens * inputRate) / 1e6
+        else if (inputTokens !== null && output !== null)
+          usage.cost = (inputTokens * inputRate + output * outputRate) / 1e6
       }
       const length = res.getHeader('content-length')
       const details = {
@@ -88,7 +93,7 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
         failure:
           usage?.failure ?? res.locals.failure ?? (closed ? 'connection_closed' : status === 404 ? 'unmatched' : null),
         totalTokens,
-        ratePerMillion: usage?.cost != null ? (usage.ratePerMillion ?? null) : null,
+        ...(usage?.cost != null ? usage.rates : {}),
         cachedTokens: meter?.cached ?? null,
         reasoningTokens: meter?.reasoning ?? null,
         audioSeconds: meter?.seconds ?? null,

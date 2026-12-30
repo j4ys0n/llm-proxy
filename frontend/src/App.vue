@@ -186,9 +186,8 @@ async function saveServer() {
   notice.value = 'Server saved. Test the connection to refresh its models.'
 }
 async function saveRoute() {
-  const { model, provider, input, output } = route.value
-  const rate = (n) => (n === '' || n == null ? null : Number(n))
-  await api('/api/routes', { model, provider, input: rate(input), output: rate(output) })
+  const { model, provider } = route.value
+  await api('/api/routes', { model, provider })
   route.value = {}
 }
 function viewUsage(id) {
@@ -396,7 +395,10 @@ function switchTo(i) {
                   <details v-if="r.details">
                     <summary>{{ r.details.upstream || 'Request' }} {{ r.details.upstreamStatus ?? '' }}</summary>
                     <div v-if="r.details.requestId">Request ID · {{ r.details.requestId }}</div>
-                    <div v-if="r.details.ratePerMillion != null">
+                    <div v-if="r.details.inputRate != null">
+                      Input {{ cost(r.details.inputRate) }} · Output {{ cost(r.details.outputRate) }} per 1M
+                    </div>
+                    <div v-else-if="r.details.ratePerMillion != null">
                       Rate · {{ cost(r.details.ratePerMillion) }} / 1M tokens
                     </div>
                     <div v-if="r.details.backfilledAt">Backfilled · {{ date(r.details.backfilledAt) }}</div>
@@ -527,10 +529,7 @@ function switchTo(i) {
       <section v-if="tab === 3">
         <form class="panel" @submit.prevent="run(saveRoute)">
           <h2>Route a model</h2>
-          <p>
-            Pin a model to a server to override discovery. Optional split rates apply only if no flat rate is set in
-            Pricing.
-          </p>
+          <p>Pin a model to a server to override discovery. Set input and output rates in Pricing.</p>
           <div class="grid">
             <label>Model ID<input required list="models" v-model.trim="route.model" /></label>
             <datalist id="models"><option v-for="m in providers.flatMap((p) => p.models)" :value="m" /></datalist>
@@ -539,14 +538,12 @@ function switchTo(i) {
                 <option v-for="p in providers" :value="p.base">{{ p.base }}</option>
               </select></label
             >
-            <label>Input USD / million tokens<input type="number" min="0" step="any" v-model="route.input" /></label>
-            <label>Output USD / million tokens<input type="number" min="0" step="any" v-model="route.output" /></label>
           </div>
           <button class="primary" :disabled="busy">Save route</button>
         </form>
         <article v-for="r in routes" class="panel">
           <strong>{{ r.model }}</strong>
-          <p>{{ r.provider }} · Input {{ cost(r.input) }} · Output {{ cost(r.output) }}</p>
+          <p>{{ r.provider }}</p>
           <button @click="route = { ...r }">Edit</button
           ><button class="danger" @click="run(() => api('/api/routes', { model: r.model, remove: true }))">
             Remove route

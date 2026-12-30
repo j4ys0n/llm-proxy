@@ -15,17 +15,17 @@ const added = ref([])
 const rows = computed(() => {
   const map = new Map()
   function entry(model) {
-    if (!map.has(model)) map.set(model, { model, rate: null, pending: 0, tokens: 0, requests: 0, unmetered: 0 })
+    if (!map.has(model))
+      map.set(model, { model, inputRate: null, outputRate: null, pending: 0, tokens: 0, requests: 0, unmetered: 0 })
     return map.get(model)
   }
   for (const p of props.providers) if (p.enabled) for (const id of p.models) entry(id).available = true
   for (const r of props.routes) {
     const row = entry(r.model)
     row.routed = true
-    row.split = r.input != null && r.output != null
   }
   for (const r of props.data.history) Object.assign(entry(r.model), r)
-  for (const r of props.data.prices) entry(r.model).rate = r.rate
+  for (const r of props.data.prices) Object.assign(entry(r.model), r)
   for (const id of added.value) entry(id)
   return [...map.values()].sort((a, b) => a.model.localeCompare(b.model))
 })
@@ -34,17 +34,25 @@ function add() {
   if (!rows.value.some((r) => r.model === custom.value)) added.value.push(custom.value)
   const id = custom.value
   custom.value = ''
-  requestAnimationFrame(() => document.getElementById('price-' + id)?.focus())
+  requestAnimationFrame(() => document.getElementById('inputRate-' + id)?.focus())
 }
-function edit(row, value) {
-  const rate = value === '' ? null : Number(value)
-  if (rate === row.rate) drafts.value.delete(row.model)
-  else drafts.value.set(row.model, { model: row.model, previous: row.rate, rate })
+const fields = ['inputRate', 'outputRate']
+function edit(row, field, value) {
+  // Keep partial decimals intact until submit.
+  const draft = drafts.value.get(row.model) ?? {
+    model: row.model,
+    previous: { inputRate: row.inputRate, outputRate: row.outputRate },
+    inputRate: String(row.inputRate ?? ''),
+    outputRate: String(row.outputRate ?? '')
+  }
+  draft[field] = value
+  if (fields.every((f) => draft[f] === String(row[f] ?? ''))) drafts.value.delete(row.model)
+  else drafts.value.set(row.model, draft)
 }
-const pending = computed(() => rows.value.filter((r) => r.pending && r.rate !== null))
+const pending = computed(() => rows.value.filter((r) => r.pending && r.inputRate !== null))
 const count = computed(() => pending.value.reduce((total, r) => total + r.pending, 0))
 const dollars = (n) => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 10 })
-const amount = (items) => dollars(items.reduce((sum, r) => sum + (r.tokens * r.rate) / 1e6, 0))
+const amount = (items) => dollars(items.reduce((sum, r) => sum + r.estimate, 0))
 const preview = ref(null)
 watch(
   () => props.data,
@@ -55,7 +63,16 @@ watch(
 )
 function save() {
   props.run(async () => {
-    const result = await props.api('/api/pricing/save', { rows: [...drafts.value.values()] })
+    const number = (value) => (value === '' ? null : Number(value))
+    const changes = [...drafts.value.values()].map(({ model, previous, inputRate, outputRate }) => ({
+      model,
+      previous,
+      inputRate: number(inputRate),
+      outputRate: number(outputRate)
+    }))
+    if (changes.some((r) => (r.inputRate === null) !== (r.outputRate === null)))
+      throw Error('Enter both prices. Use 0 for a free direction or clear both fields to remove pricing.')
+    const result = await props.api('/api/pricing/save', { rows: changes })
     drafts.value.clear()
     return (
       result.changes +
@@ -68,7 +85,14 @@ function backfill() {
   const items = preview.value
   props.run(async () => {
     const result = await props.api('/api/pricing/backfill', {
-      rows: items.map(({ model, rate, pending, tokens }) => ({ model, rate, pending, tokens }))
+      rows: items.map(({ model, inputRate, outputRate, pending, tokens, estimate }) => ({
+        model,
+        inputRate,
+        outputRate,
+        pending,
+        tokens,
+        estimate
+      }))
     })
     preview.value = null
     return (
@@ -82,10 +106,10 @@ function backfill() {
 </script>
 <template>
   <div class="panel">
-    <h2>Flat rates in USD per million tokens</h2>
+    <h2>USD per million tokens</h2>
     <p>
-      One rate covers input and output across all upstreams. Saving affects future requests only. Zero is free. Clear a
-      rate to use route pricing, if configured.
+      Set input and output rates separately. Use 0 for free tokens or clear both fields to remove pricing. Saving
+      affects future requests only.
     </p>
     <form class="filters" @submit.prevent="add">
       <input
@@ -108,10 +132,11 @@ function backfill() {
         <thead>
           <tr>
             <th>Model</th>
-            <th>USD / 1M tokens</th>
+            <th>Input / 1M</th>
+            <th>Output / 1M</th>
             <th>Missing cost</th>
             <th>Tokens to price</th>
-            <th>No token count</th>
+            <th>Insufficient usage</th>
             <th></th>
           </tr>
         </thead>
@@ -121,17 +146,18 @@ function backfill() {
               <strong>{{ row.model }}</strong>
               <div v-if="!row.available && !row.routed">{{ row.requests ? 'History only' : 'Not discovered' }}</div>
             </td>
-            <td>
+            <td v-for="field in fields" :key="field">
               <input
                 type="number"
                 min="0"
                 max="1000000000"
                 step="any"
-                :id="'price-' + row.model"
-                :aria-label="'Rate for ' + row.model"
-                :placeholder="row.split ? 'Route rates' : 'Unset'"
-                :value="drafts.has(row.model) ? drafts.get(row.model).rate : row.rate"
-                @input="edit(row, $event.target.value)"
+                inputmode="decimal"
+                :id="field + '-' + row.model"
+                :aria-label="(field === 'inputRate' ? 'Input' : 'Output') + ' rate for ' + row.model"
+                placeholder="Unset"
+                :value="drafts.has(row.model) ? drafts.get(row.model)[field] : row[field]"
+                @input="edit(row, field, $event.target.value)"
                 :disabled="busy"
               />
             </td>
@@ -141,7 +167,7 @@ function backfill() {
             <td>
               <button
                 type="button"
-                v-if="row.pending && row.rate !== null"
+                v-if="row.pending && row.inputRate !== null"
                 :disabled="busy || !!drafts.size"
                 @click="preview = [row]"
               >
@@ -153,8 +179,8 @@ function backfill() {
       </table>
     </div>
     <p>
-      Missing cost includes successful requests with token counts and no saved cost. Requests without token counts stay
-      unpriced.
+      Missing cost includes successful requests with token counts and no saved cost. Different rates require separate
+      token counts. Embeddings can use input alone. Requests without token counts stay unpriced.
     </p>
     <button type="button" :disabled="busy || !!drafts.size || !count" @click="preview = pending">
       Backfill all eligible ({{ count }})
@@ -167,8 +193,8 @@ function backfill() {
       later.
     </p>
     <p v-for="r in preview" :key="r.model">
-      <strong>{{ r.model }}</strong> · {{ r.pending }} requests · {{ r.tokens.toLocaleString() }} tokens ×
-      {{ dollars(r.rate) }} / 1M = {{ amount([r]) }}
+      <strong>{{ r.model }}</strong> · {{ r.pending }} requests · {{ r.tokens.toLocaleString() }} tokens · Input
+      {{ dollars(r.inputRate) }} / 1M · Output {{ dollars(r.outputRate) }} / 1M · {{ amount([r]) }}
     </p>
     <button class="primary" :disabled="busy || !!drafts.size" @click="backfill">Confirm backfill</button>
     <button :disabled="busy" @click="preview = null">Cancel</button>

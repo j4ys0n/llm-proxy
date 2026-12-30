@@ -25,6 +25,12 @@ jobs:
       - name: Run tests
         run: yarn test
 
+      - name: Verify decimal price entry in Chrome
+        run: |
+          yarn --cwd frontend install --frozen-lockfile
+          yarn build
+          node --test frontend/pricing.test.cjs
+
   build:
     name: Build
     runs-on: ubuntu-latest
