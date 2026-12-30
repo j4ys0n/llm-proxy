@@ -1,10 +1,35 @@
-# LLM Proxy 1.8
+# LLM Proxy 1.9
 
 A single-instance OpenAI-compatible gateway with a Vue admin console. The gateway serves selected inference routes with bearer authentication. POST requests require a model. The console at `/admin` manages inference keys, upstreams, routing and usage.
 
 ## Older Docker hosts with an external reverse proxy
 
-If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.8.1-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
+If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.9.0-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
+
+## Request logs
+
+The gateway writes one JSON line with `event=request` to stdout when each incoming HTTP request finishes or disconnects. This includes admin, discovery, static files, authentication failures, disabled endpoints and rate limits. Requests stopped by an external reverse proxy are visible only in its access logs. Use `docker logs -f --tail 50 llmp` or, with jq:
+
+```sh
+docker logs -f --tail 50 llmp | jq -Rrc 'fromjson? | select(.event == "request")'
+```
+
+- The gateway creates an `X-Request-ID` and sends it to the client and inference provider. Match it to **Usage → Latest requests → Details**. Timestamps are UTC request start times. Duration includes upload and streaming. Upstream milliseconds measure the wait for response headers. A disconnected request logs 499, a failed upstream stream logs 502 even if HTTP headers already went out.
+- Inference details include provider ID and origin, routing decision, model, key label and ID, status, response size, estimated USD and provider-reported usage. Cached and reasoning tokens are breakdowns, not extra tokens. Missing quantities stay null. Streaming chat clients can request `stream_options.include_usage` where supported.
+- The log uses route templates and marks unknown paths as unmatched. It excludes query strings, authorization headers, cookies, request bodies and upstream error bodies. Treat key labels, model IDs and IPs as potentially sensitive. Keep Docker log rotation enabled and protect admin access. The initial setup code still appears in startup logs when setup is required.
+- SQLite stores details for inference rows only. Older rows remain readable with blank details. Back up the data directory before upgrading. A downgrade to 1.8.x needs the original database for continued usage recording because those versions insert a fixed number of columns.
+
+### Client IP behind an external proxy
+
+Use `START_NGINX=false` and set `TRUSTED_PROXIES` to the IP of the reverse proxy connecting to the gateway (comma-separated IPs or trusted proxy CIDRs). Check `peerIp` in logs and verify it belongs to your proxy before adding it. Do not trust an entire client LAN or a shared NAT address. Recreate the gateway after updating the environment. The built-in Nginx configuration trusts loopback when enabled.
+
+The edge proxy must overwrite the incoming header in both public and private locations:
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+The gateway ignores forwarding headers from untrusted peers. With a trusted proxy, `clientIp` is the first untrusted address walking back through the chain. Set `LOG_CLIENT_IP=false` to omit both addresses from future logs and usage records. Existing entries remain.
 
 ## Endpoint access
 
@@ -19,7 +44,7 @@ Use [gateway.conf.example](gateway.conf.example) with the bundled Nginx. Replace
 
 ## Upgrade from 1.5.4
 
-1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.8.1`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
+1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.9.0`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
 2. Use the Nginx config above with your existing TLS paths and trusted admin network. Run `docker compose up -d llmp`.
 3. Open `https://your-host/admin`. Sign in with the credentials in the mounted file. If they are missing, short or the old default, enter the one-time code from the container logs and create an administrator. This code expires after 30 minutes or a restart. Restrict access to the logs. A UI-created administrator persists in SQLite and takes precedence over the environment.
 4. Choose **API keys → Import existing key** and paste your client key. The browser sends only its hash. Existing clients receive 401 until import. Test an inference call and check Usage. No JWT signing secret is needed.

@@ -360,3 +360,194 @@ test('endpoint permissions, unversioned routing, speech output and multipart inp
     403
   )
 })
+
+test('access log covers all outcomes once without secrets and correlates usage, forwarded IP and upstream', async (t) => {
+  const dir = temp(t)
+  const logs = []
+  t.mock.method(console, 'log', (line) => logs.push(JSON.parse(line)))
+  let upstreamId
+  const provider = await listen(
+    t,
+    createServer((req, res) => {
+      upstreamId = req.headers['x-request-id']
+      if (req.url.endsWith('transcriptions'))
+        return res.end('{"text":"not-for-logs","usage":{"type":"duration","seconds":4}}')
+      if (req.url.endsWith('/completions') && !req.url.includes('chat')) {
+        res.statusCode = 404
+        return res.end('provider-secret-response')
+      }
+      res.setHeader('Content-Type', 'text/event-stream')
+      res.write('data: {"choices":[{"delta":{"content":"not-for-logs"}}]}\n\n')
+      res.end(
+        'data: {"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":7},"completion_tokens_details":{"reasoning_tokens":2}}}\n\ndata: [DONE]\n\n'
+      )
+    })
+  )
+  const env = {
+    DATA_DIR: dir,
+    START_NGINX: 'false',
+    AUTH_USERNAME: 'owner',
+    AUTH_PASSWORD: 'password-never-log',
+    TARGET_URLS: provider + '|provider-key-never-log',
+    TRUSTED_PROXIES: '127.0.0.1/32'
+  }
+  const { app, db } = createApp(env)
+  t.after(() => db.close())
+  const base = await listen(t, createServer(app))
+  const key = generateKey()
+  const id = addKey(db, key, { username: 'alice', models: ['demo'] })
+  const headers = {
+    Authorization: 'Bearer ' + key,
+    'Content-Type': 'application/json',
+    'X-Forwarded-For': '10.1.1.90',
+    'X-Request-ID': 'forged',
+    Cookie: 'auth=cookie-never-log'
+  }
+  async function send(path, body, extra = {}) {
+    const count = logs.length
+    const r = await fetch(base + path, { method: body ? 'POST' : 'GET', headers: { ...headers, ...extra }, body })
+    await r.text()
+    assert.equal(logs.length, count + 1)
+    const log = logs.at(-1)
+    assert.equal(log.event, 'request')
+    assert.equal(log.requestId, r.headers.get('x-request-id'))
+    assert.notEqual(log.requestId, 'forged')
+    assert.equal(log.status, r.status)
+    return log
+  }
+  const payload = JSON.stringify({ model: 'demo', stream: true, prompt: 'not-for-logs' })
+  const event = await send('/v1/chat/completions?token=query-never-log', payload)
+  assert.equal(event.requestId, upstreamId)
+  assert.equal(event.keyId, id)
+  assert.equal(event.keyLabel, 'alice')
+  assert.equal(event.endpoint, '/v1/chat/completions')
+  assert.equal(event.routing, 'fallback')
+  assert.equal(event.upstream, provider)
+  assert.equal(event.upstreamStatus, 200)
+  assert.equal(event.totalTokens, 15)
+  assert.equal(event.cachedTokens, 7)
+  assert.equal(event.reasoningTokens, 2)
+  assert.equal(event.stream, true)
+  assert.equal(event.clientIp, '10.1.1.90')
+  assert.equal(event.peerIp, '127.0.0.1')
+  assert(event.responseBytes > 0)
+  const { report } = require('../dist/store')
+  assert.equal(report(db, 1, id).recent[0].details.requestId, event.requestId)
+  assert.equal((await send('/v1/completions', payload)).failure, 'upstream_http')
+  assert.equal((await send('/v1/models', null, { Authorization: 'Bearer bad-key-never-log' })).status, 401)
+  assert.equal((await send('/v1/embeddings', payload)).failure, 'endpoint_disabled')
+  assert.equal((await send('/api/keys/path-never-log')).status, 403)
+  assert.equal((await send('/unknown/path-never-log')).status, 404)
+  assert.equal((await send('/v1/chat/completions', '{')).status, 400)
+  assert.equal((await send('/v1/chat/completions', '{"model":"different"}')).status, 403)
+  assert.equal(
+    (
+      await send('/auth/login', JSON.stringify({ username: 'owner', password: env.AUTH_PASSWORD }), {
+        'X-Gateway-Admin': '1'
+      })
+    ).status,
+    200
+  )
+  assert.equal(report(db, 1, id).summary[0].requests, 2)
+  assert(!JSON.stringify(logs).includes(key))
+  assert.doesNotMatch(JSON.stringify(logs), /never-log|not-for-logs|provider-secret-response|forged/)
+})
+test('IP logging ignores untrusted forwarding, handles proxy chains and can be disabled', async (t) => {
+  const events = []
+  t.mock.method(console, 'log', (line) => events.push(JSON.parse(line)))
+  for (const [trusted, enabled, expected] of [
+    ['', 'true', '127.0.0.1'],
+    ['127.0.0.1', 'true', '192.0.2.17'],
+    ['127.0.0.1,192.0.2.17', 'true', '198.51.100.1'],
+    ['127.0.0.1', 'false', null]
+  ]) {
+    const { app, db } = createApp({
+      DATA_DIR: temp(t),
+      AUTH_USERNAME: 'admin',
+      AUTH_PASSWORD: 'local-testing-pass',
+      START_NGINX: 'false',
+      TRUSTED_PROXIES: trusted,
+      LOG_CLIENT_IP: enabled
+    })
+    t.after(() => db.close())
+    const base = await listen(t, createServer(app))
+    await fetch(base + '/admin', { headers: { 'X-Forwarded-For': '198.51.100.1, 192.0.2.17' } })
+    assert.equal(events.at(-1).clientIp, expected)
+    if (!expected) assert.equal(events.at(-1).peerIp, null)
+  }
+})
+test('duration-only, zero token and total-only usage remain distinct', () => {
+  const audio = new Meter(false)
+  audio.write(Buffer.from('{"usage":{"type":"duration","seconds":4}}'))
+  audio.consume()
+  assert.equal(audio.seconds, 4)
+  assert.equal(audio.input, null)
+  const total = new Meter(false)
+  total.write(Buffer.from('{"usage":{"total_tokens":30,"output_tokens":0}}'))
+  total.consume()
+  assert.equal(total.total, 30)
+  assert.equal(total.output, 0)
+})
+
+test('aborted inference is recorded once as 499 and stops the provider stream', async (t) => {
+  const dir = temp(t)
+  const events = []
+  t.mock.method(console, 'log', (line) => events.push(JSON.parse(line)))
+  let stopped
+  const closed = new Promise((resolve) => {
+    stopped = resolve
+  })
+  const origin = await listen(
+    t,
+    createServer((req, res) => {
+      res.once('close', stopped)
+      res.setHeader('Content-Type', 'text/event-stream')
+      res.write('data: {"choices":[]}\n\n')
+    })
+  )
+  const { app, db } = createApp({
+    DATA_DIR: dir,
+    AUTH_USERNAME: 'owner',
+    AUTH_PASSWORD: 'test-password',
+    TARGET_URLS: origin
+  })
+  t.after(() => db.close())
+  const key = generateKey()
+  addKey(db, key, { username: 'cancel-test' })
+  const base = await listen(t, createServer(app))
+  const r = await fetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: '{"model":"demo","stream":true}'
+  })
+  const reader = r.body.getReader()
+  await reader.read()
+  await reader.cancel()
+  await Promise.race([
+    closed,
+    new Promise((_, reject) => setTimeout(() => reject(Error('provider stream is still open')), 3000).unref())
+  ])
+  assert.equal(events.length, 1)
+  assert.equal(events[0].status, 499)
+  assert.equal(db.prepare('SELECT status FROM usage').get().status, 499)
+})
+test('upgrade keeps existing requests readable and migrates only once', (t) => {
+  const dir = temp(t)
+  const { DatabaseSync } = require('node:sqlite')
+  const legacy = new DatabaseSync(join(dir, 'gateway.sqlite'))
+  legacy.exec(
+    'CREATE TABLE usage(keyId TEXT, started INTEGER, duration INTEGER,model TEXT,endpoint TEXT,status INTEGER,input INTEGER,output INTEGER,cost REAL)'
+  )
+  legacy
+    .prepare('INSERT INTO usage VALUES(?,?,?,?,?,?,?,?,?)')
+    .run('legacy', Date.now(), 8, 'test', '/pooling', 200, 12, 0, null)
+  legacy.close()
+  const db = openStore(dir)
+  db.prepare('INSERT INTO keys(id,username,hash) VALUES(?,?,?)').run('legacy', 'user', 'digest')
+  db.close()
+  const migrated = openStore(dir)
+  const result = require('../dist/store').report(migrated, 1, 'legacy')
+  assert.equal(result.summary[0].input, 12)
+  assert.equal(result.recent[0].details, null)
+  migrated.close()
+})

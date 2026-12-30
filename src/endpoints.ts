@@ -60,8 +60,10 @@ export function endpointPolicy(app: Express, db: DatabaseSync, admin: RequestHan
     res.sendStatus(204)
   })
   const guard: RequestHandler = (req, res, next) => {
-    if (!catalog.some((e) => e.path === req.path && e.method === req.method) || !allows(req.path))
+    if (!catalog.some((e) => e.path === req.path && e.method === req.method) || !allows(req.path)) {
+      res.locals.failure = 'endpoint_disabled'
       return res.sendStatus(404)
+    }
     next()
   }
   return { allows, guard }

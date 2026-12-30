@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { Key, lookup } from '../store'
+import { inference } from '../access'
 import { Meter } from '../usage'
 
 import { catalog, endpointPolicy, parseInference } from '../endpoints'
@@ -38,7 +39,11 @@ export function gateway(
   const auth: RequestHandler = (req, res, next) => {
     const secret = req.get('Authorization')?.match(/^Bearer (\S+)$/i)?.[1]
     const key = secret && lookup(db, secret)
-    if (!key) return res.sendStatus(401)
+    if (!key) {
+      res.locals.failure = 'invalid_api_key'
+      return res.sendStatus(401)
+    }
+    res.locals.key = key
     if (key.rpm) {
       const now = Date.now()
       let w = windows.get(key.id)
@@ -46,9 +51,11 @@ export function gateway(
         w = { until: now + 60000, count: 0 }
         windows.set(key.id, w)
       }
-      if (++w.count > key.rpm) return res.sendStatus(429)
+      if (++w.count > key.rpm) {
+        res.locals.failure = 'rate_limit'
+        return res.sendStatus(429)
+      }
     }
-    res.locals.key = key
     next()
   }
   app.get('/v1/models', guard, auth, (_, res) => {
@@ -78,52 +85,41 @@ export function gateway(
       const key: Key = res.locals.key
       const model = req.body?.model
       if (typeof model !== 'string' || !model.trim() || model.length > 256) return res.sendStatus(400)
-      if (key.models.length && !key.models.includes(model)) return res.sendStatus(403)
+      res.locals.model = model
+      if (key.models.length && !key.models.includes(model)) {
+        res.locals.failure = 'model_denied'
+        return res.sendStatus(403)
+      }
       if (req.path === '/v1/responses') {
         if (req.body.previous_response_id || req.body.conversation || req.body.background || req.body.store)
           return res.sendStatus(400)
         req.body.store = false
       }
-      const started = Date.now()
+      const info = inference(res, model, req.body?.stream === true)
       const abort = new AbortController()
-      let meter = new Meter(false)
-      let price: number | null = null
-      let recorded = false
-      function record(status: number) {
-        if (recorded) return
-        recorded = true
-        try {
-          db.prepare('INSERT INTO usage VALUES (?,?,?,?,?,?,?,?,?)').run(
-            key.id,
-            started,
-            Date.now() - started,
-            model,
-            req.path,
-            status,
-            meter.input,
-            meter.output,
-            price
-          )
-        } catch {
-          console.error('Failed to persist request metrics')
-        }
-      }
-      res.once('finish', () => record(res.statusCode))
-      res.once('close', () => {
-        abort.abort()
-        record(499)
-      })
+      res.once('close', () => abort.abort())
       try {
         const route = db.prepare('SELECT * FROM routes WHERE model=?').get(model)
         const active = providers.filter((p) => p.enabled)
         const p = route
           ? active.find((p) => p.base === route.provider)
           : ([...active].reverse().find((p) => p.models.some((m) => m.id === model)) ?? active[0])
-        if (!p) return res.sendStatus(503)
-        if (!allows(req.path, p.id)) return res.sendStatus(403)
+        if (!p) {
+          info.failure = 'no_upstream'
+          return res.sendStatus(503)
+        }
+        info.routing = route ? 'pinned' : p.models.some((m) => m.id === model) ? 'discovered' : 'fallback'
+        info.upstream = new URL(p.base).origin
+        info.providerId = p.id
+
+        if (!allows(req.path, p.id)) {
+          info.failure = 'endpoint_denied'
+          return res.sendStatus(403)
+        }
         const url = req.path.startsWith('/v1/') ? p.base + req.path.slice(3) : p.base.replace(/\/v1$/, '') + req.path
-        const headers = { ...p.headers }
+        const headers: Record<string, string> = { ...p.headers, 'X-Request-ID': res.locals.requestId }
         if (res.locals.audio) delete headers['Content-Type']
+        const sent = performance.now()
         const upstream = await fetch(url, {
           method: 'POST',
           headers,
@@ -131,18 +127,29 @@ export function gateway(
           redirect: 'error',
           signal: abort.signal
         })
+        info.upstreamStatus = upstream.status
+        info.upstreamMs = Math.round(performance.now() - sent)
         if (!upstream.ok || !upstream.body) {
+          info.failure = 'upstream_http'
           await upstream.body?.cancel()
           return res.status(upstream.status).json({ error: 'Provider request failed' })
         }
         const type = upstream.headers.get('content-type') || 'application/json'
         res.set('Content-Security-Policy', "default-src 'none'; sandbox")
-        meter = new Meter(type.includes('event-stream'))
+        info.stream = type.includes('event-stream')
+        const meter = new Meter(info.stream)
+        info.meter = meter
+        info.responseBytes = 0
+        const sourceStream = Readable.fromWeb(upstream.body)
+        sourceStream.once('error', () => {
+          if (!res.destroyed) info.failure = 'upstream_stream'
+        })
         res.status(upstream.status).set('Content-Type', type).set('X-Accel-Buffering', 'no')
         await pipeline(
-          Readable.fromWeb(upstream.body),
+          sourceStream,
           async function* (source) {
             for await (const chunk of source) {
+              info.responseBytes = (info.responseBytes ?? 0) + chunk.length
               if (!type.startsWith('audio/') && !type.startsWith('application/octet-stream')) meter.write(chunk)
               yield chunk
             }
@@ -154,11 +161,12 @@ export function gateway(
               meter.input !== null &&
               meter.output !== null
             )
-              price = (meter.input * route.input + meter.output * route.output) / 1000000
+              info.cost = (meter.input * route.input + meter.output * route.output) / 1000000
           },
           res
         )
       } catch {
+        if (!res.destroyed) info.failure = info.upstreamStatus ? 'upstream_stream' : 'upstream_connection'
         if (!res.headersSent && !res.destroyed) res.sendStatus(502)
         else res.destroy()
       }

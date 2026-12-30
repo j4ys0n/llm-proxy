@@ -34,6 +34,9 @@ export function openStore(dir = process.env.DATA_DIR || './data') {
     );
 
   `)
+  // Existing usage records have no request details.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('usage') WHERE name='details'").get())
+    db.exec('ALTER TABLE usage ADD COLUMN details TEXT')
   return db
 }
 
@@ -95,5 +98,8 @@ export function report(db: DatabaseSync, days: number, keyId: string) {
     )
     .all(...args)
   const recent = db.prepare('SELECT username,usage.*' + where + ' ORDER BY started DESC LIMIT 100').all(...args)
-  return { summary, recent }
+  return {
+    summary,
+    recent: recent.map(({ details, ...row }) => ({ ...row, details: details ? JSON.parse(String(details)) : null }))
+  }
 }
