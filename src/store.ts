@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { tokensSQL } from './pricing'
 
 export const digest = (key: string) => createHash('sha256').update(key).digest('hex')
 export const generateKey = () => 'sk-' + randomBytes(32).toString('hex')
@@ -29,6 +30,8 @@ export function openStore(dir = process.env.DATA_DIR || './data') {
     );
     CREATE INDEX IF NOT EXISTS by_key ON usage(keyId,started);
     CREATE INDEX IF NOT EXISTS by_time ON usage(started);
+    CREATE TABLE IF NOT EXISTS model_prices (model TEXT PRIMARY KEY, rate REAL NOT NULL CHECK(rate >= 0));
+    CREATE INDEX IF NOT EXISTS usage_by_model ON usage(model);
     CREATE TABLE IF NOT EXISTS routes (
       model TEXT PRIMARY KEY, provider TEXT, input REAL, output REAL
     );
@@ -91,7 +94,7 @@ export function report(db: DatabaseSync, days: number, keyId: string) {
     .prepare(
       `SELECT keyId, username, model, count(*) requests,
     sum(status>=400) errors, round(avg(duration)) latency,
-    sum(input) input, sum(output) output, count(input) metered,
+    sum(input) input, sum(output) output, count(${tokensSQL}) metered, sum(${tokensSQL}) tokens,
     sum(cost) cost, count(cost) priced` +
         where +
         ' GROUP BY keyId,model ORDER BY requests DESC'
