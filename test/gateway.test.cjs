@@ -24,9 +24,61 @@ async function listen(t, server) {
   return 'http://127.0.0.1:' + server.address().port
 }
 
-test('no default admin login', () => {
-  assert.throws(() => createApp({}), /AUTH_PASSWORD/)
-  assert.throws(() => createApp({ AUTH_USERNAME: 'admin', AUTH_PASSWORD: 'secure_password' }))
+test('setup requires a one-time code and persists the administrator and imported key', async (t) => {
+  const dir = temp(t)
+  const env = { DATA_DIR: dir, AUTH_USERNAME: 'admin', AUTH_PASSWORD: 'secure_password' }
+  let code
+  const log = console.log
+  const start = async () => {
+    console.log = (line) => {
+      if (line.startsWith('One-time admin')) code = line.split(' ').at(-1)
+    }
+    let instance
+    try {
+      instance = createApp(env)
+    } finally {
+      console.log = log
+    }
+    t.after(() => instance.db.close())
+    return listen(t, createServer(instance.app))
+  }
+  let base = await start()
+  assert.ok(code)
+  const post = (path, body, cookie = '') =>
+    fetch(base + path, {
+      method: 'POST',
+      headers: { 'X-Gateway-Admin': '1', 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify(body)
+    })
+  const login = { username: 'owner', password: randomBytes(24).toString('hex') }
+  assert.equal((await post('/auth/login', { username: 'admin', password: env.AUTH_PASSWORD })).status, 401)
+  assert.equal((await post('/auth/setup', { ...login, code: 'wrong' })).status, 403)
+  const created = await post('/auth/setup', { ...login, code })
+  assert.equal(created.status, 200)
+  assert.equal((await post('/auth/setup', { ...login, code })).status, 409)
+  const cookie = created.headers.get('set-cookie').split(';')[0]
+  const token = generateKey()
+  const payload = {
+    username: 'personal',
+    hash: require('node:crypto').createHash('sha256').update(token).digest('hex')
+  }
+  assert.equal((await post('/api/keys/import', payload)).status, 401)
+  assert.equal((await post('/api/keys/import', { ...payload, hash: 'bad' }, cookie)).status, 400)
+  const imported = await post('/api/keys/import', payload, cookie)
+  assert.equal(imported.status, 201)
+  assert.deepEqual(Object.keys(await imported.json()), ['id'])
+  assert.equal((await post('/api/keys/import', payload, cookie)).status, 400)
+  code = null
+  base = await start()
+  assert.equal(code, null)
+  assert.equal((await post('/auth/login', login)).status, 200)
+  assert.equal((await post('/auth/login', { ...login, password: 'wrong' })).status, 401)
+  for (const [value, status] of [
+    [token, 200],
+    [payload.hash, 401]
+  ]) {
+    assert.equal((await fetch(base + '/v1/models', { headers: { Authorization: 'Bearer ' + value } })).status, status)
+  }
 })
 test('file persistence, unique hashes and expiration', (t) => {
   const dir = temp(t)

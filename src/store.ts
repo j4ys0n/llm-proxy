@@ -38,6 +38,11 @@ export function openStore(dir = process.env.DATA_DIR || './data') {
 }
 
 export function addKey(db: DatabaseSync, key: string, options: Partial<Key>) {
+  if (!/^[a-zA-Z0-9._~+/-]{32,8192}={0,2}$/.test(key)) throw new Error('Invalid key')
+  return addKeyHash(db, digest(key), options)
+}
+
+export function addKeyHash(db: DatabaseSync, hash: string, options: Partial<Key>) {
   const { username, models = [], rpm = 0, expires = null } = options
   if (
     typeof username !== 'string' ||
@@ -49,14 +54,15 @@ export function addKey(db: DatabaseSync, key: string, options: Partial<Key>) {
     !Number.isSafeInteger(rpm) ||
     rpm < 0 ||
     (expires !== null && (!Number.isSafeInteger(expires) || expires <= Date.now())) ||
-    !/^[a-zA-Z0-9._~+/-]{32,8192}=*$/.test(key)
+    typeof hash !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(hash)
   )
     throw new Error('Invalid key or settings')
   const id = randomUUID()
   db.prepare('INSERT INTO keys VALUES (?,?,?,?,NULL,?,?,?)').run(
     id,
     username.trim(),
-    digest(key),
+    hash,
     Date.now(),
     expires,
     rpm,

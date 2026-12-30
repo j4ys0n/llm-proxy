@@ -1,6 +1,6 @@
 services:
   llmp:
-    image: ghcr.io/j4ys0n/llm-proxy:1.7.0
+    image: ghcr.io/j4ys0n/llm-proxy:1.7.1
     container_name: llmp
     hostname: llmp
     restart: unless-stopped
