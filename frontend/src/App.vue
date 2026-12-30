@@ -341,7 +341,24 @@ function switchTo(i) {
           <table>
             <thead>
               <tr>
-                <th v-for="h in ['Time', 'Key', 'Model', 'HTTP', 'Duration', 'Input', 'Output']">{{ h }}</th>
+                <th
+                  v-for="h in [
+                    'Time',
+                    'Key',
+                    'Model',
+                    'HTTP',
+                    'Duration',
+                    'Input',
+                    'Output',
+                    'Total',
+                    'Client IP',
+                    'Endpoint',
+                    'Est. cost',
+                    'Details'
+                  ]"
+                >
+                  {{ h }}
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -353,6 +370,31 @@ function switchTo(i) {
                 <td>{{ r.duration }} ms</td>
                 <td>{{ format(r.input) }}</td>
                 <td>{{ format(r.output) }}</td>
+                <td>{{ format(r.details?.totalTokens) }}</td>
+                <td>{{ r.details?.clientIp ?? '—' }}</td>
+                <td>{{ r.endpoint }}</td>
+                <td>{{ cost(r.cost) }}</td>
+                <td>
+                  <details v-if="r.details">
+                    <summary>{{ r.details.upstream || 'Request' }} {{ r.details.upstreamStatus ?? '' }}</summary>
+                    <div>Request ID · {{ r.details.requestId }}</div>
+                    <div v-if="r.details.failure">Failure · {{ r.details.failure }}</div>
+                    <div v-if="r.details.routing">Server #{{ r.details.providerId }} · {{ r.details.routing }}</div>
+                    <div v-if="r.details.upstreamMs != null">Upstream headers · {{ r.details.upstreamMs }} ms</div>
+                    <div v-if="r.details.responseBytes != null">
+                      Response · {{ format(r.details.responseBytes) }} bytes
+                    </div>
+                    <div v-if="r.details.stream">Streamed response</div>
+                    <div v-if="r.details.audioSeconds != null">Audio · {{ r.details.audioSeconds }} s</div>
+                    <div v-if="r.details.cachedTokens != null">
+                      Cached tokens · {{ format(r.details.cachedTokens) }}
+                    </div>
+                    <div v-if="r.details.reasoningTokens != null">
+                      Reasoning tokens · {{ format(r.details.reasoningTokens) }}
+                    </div>
+                  </details>
+                  <span v-else>—</span>
+                </td>
               </tr>
             </tbody>
           </table>

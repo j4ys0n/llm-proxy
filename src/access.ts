@@ -1,0 +1,130 @@
+import { randomUUID } from 'node:crypto'
+import { isIP } from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
+import { Express, Response } from 'express'
+import { Key } from './store'
+import { Meter } from './usage'
+
+type Inference = {
+  model: string
+  stream: boolean
+  meter?: Meter
+  cost?: number
+  providerId?: number
+  upstream?: string
+  upstreamStatus?: number
+  upstreamMs?: number
+  routing?: 'pinned' | 'discovered' | 'fallback'
+  responseBytes?: number
+  failure?: 'upstream_http' | 'upstream_connection' | 'upstream_stream' | 'endpoint_denied' | 'no_upstream'
+}
+
+export function inference(res: Response, model: string, stream: boolean): Inference {
+  return (res.locals.inference = { model, stream })
+}
+
+function ip(value?: string) {
+  if (!value || !isIP(value)) return null
+  return value.startsWith('::ffff:') && isIP(value.slice(7)) === 4 ? value.slice(7) : value
+}
+
+// Never emit arbitrary request paths, including credentials in legacy URLs.
+function endpoint(path: string, route: unknown) {
+  if (typeof route === 'string') return route
+  if (Array.isArray(route) && route.includes(path)) return path
+  if (path.startsWith('/static/assets/')) return '/static/assets/:file'
+  return '[unmatched]'
+}
+
+export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.ProcessEnv) {
+  const trusted =
+    env.TRUSTED_PROXIES?.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean) ?? []
+  if (env.START_NGINX !== 'false') trusted.push('loopback')
+  if (trusted.length) app.set('trust proxy', trusted)
+  const logIPs = env.LOG_CLIENT_IP !== 'false'
+  const insert = db.prepare(`INSERT INTO usage
+    (keyId,started,duration,model,endpoint,status,input,output,cost,details)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`)
+
+  app.use((req, res, next) => {
+    const started = Date.now()
+    const start = performance.now()
+    const path = req.path
+    const requestId = randomUUID()
+    const peerIp = logIPs ? ip(req.socket.remoteAddress) : null
+    const clientIp = logIPs ? (ip(req.ip) ?? peerIp) : null
+    res.locals.requestId = requestId
+    res.setHeader('X-Request-ID', requestId)
+    let recorded = false
+    function complete(closed: boolean) {
+      if (recorded) return
+      recorded = true
+      const key: Key | undefined = res.locals.key
+      const usage: Inference | undefined = res.locals.inference
+      const meter = usage?.meter
+      const durationMs = Math.round(performance.now() - start)
+      const status = closed ? (usage?.failure === 'upstream_stream' ? 502 : 499) : res.statusCode
+      const inputTokens = meter?.input ?? null
+      const outputTokens = meter?.output ?? null
+      const length = res.getHeader('content-length')
+      const details = {
+        requestId,
+        clientIp,
+        providerId: usage?.providerId ?? null,
+        upstream: usage?.upstream ?? null,
+        upstreamStatus: usage?.upstreamStatus ?? null,
+        upstreamMs: usage?.upstreamMs ?? null,
+        routing: usage?.routing ?? null,
+        stream: usage?.stream ?? null,
+        failure:
+          usage?.failure ?? res.locals.failure ?? (closed ? 'connection_closed' : status === 404 ? 'unmatched' : null),
+        totalTokens:
+          meter?.total ?? (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null),
+        cachedTokens: meter?.cached ?? null,
+        reasoningTokens: meter?.reasoning ?? null,
+        audioSeconds: meter?.seconds ?? null,
+        responseBytes: usage?.responseBytes ?? (closed || length === undefined ? null : Number(length))
+      }
+      console.log(
+        JSON.stringify({
+          event: 'request',
+          timestamp: new Date(started).toISOString(),
+          method: req.method,
+          endpoint: endpoint(path, req.route?.path),
+          status,
+          durationMs,
+          peerIp,
+          keyId: key?.id ?? null,
+          keyLabel: key?.username ?? null,
+          model: res.locals.model ?? null,
+          inputTokens,
+          outputTokens,
+          costUsd: usage?.cost ?? null,
+          ...details
+        })
+      )
+      if (!usage || !key) return
+      try {
+        insert.run(
+          key.id,
+          started,
+          durationMs,
+          usage.model,
+          path,
+          status,
+          inputTokens,
+          outputTokens,
+          usage.cost ?? null,
+          JSON.stringify(details)
+        )
+      } catch {
+        console.error(JSON.stringify({ event: 'usage_write_failed', requestId }))
+      }
+    }
+    res.once('finish', () => complete(false))
+    res.once('close', () => complete(!res.writableFinished))
+    next()
+  })
+}

@@ -1,4 +1,5 @@
 import express from 'express'
+import { registerAccess } from './access'
 import path from 'node:path'
 import cookieParser from 'cookie-parser'
 import { addKey, addKeyHash, generateKey, openStore, report } from './store'
@@ -10,6 +11,9 @@ import { NginxController } from './controllers/nginx'
 export function createApp(env: NodeJS.ProcessEnv) {
   const app = express()
   app.disable('x-powered-by')
+  const dir = env.DATA_DIR || './data'
+  const db = openStore(dir)
+  registerAccess(app, db, env)
   app.use((_, res, next) => {
     res.set({
       'X-Content-Type-Options': 'nosniff',
@@ -24,8 +28,6 @@ export function createApp(env: NodeJS.ProcessEnv) {
   app.get('/favicon.ico', (_, res) => res.sendStatus(204))
   app.get('/', (_, res) => res.send('LLM Proxy'))
   app.get(['/admin', '/keys'], (_, res) => res.sendFile(path.join(__dirname, 'static', 'index.html')))
-  const dir = env.DATA_DIR || './data'
-  const db = openStore(dir)
   const admin = registerAdmin(app, env, db)
   app.post('/api/keys/import', admin, (req, res) => {
     try {
