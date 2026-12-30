@@ -7,6 +7,7 @@ import type { Rates } from './pricing'
 import { Meter } from './usage'
 
 type Inference = {
+  forwarded?: boolean
   model: string
   stream: boolean
   meter?: Meter
@@ -64,6 +65,26 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
       const meter = usage?.meter
       const durationMs = Math.round(performance.now() - start)
       const status = closed ? (usage?.failure === 'upstream_stream' ? 502 : 499) : res.statusCode
+      const length = res.getHeader('content-length')
+      const common = {
+        event: 'request',
+        timestamp: new Date(started).toISOString(),
+        requestId,
+        method: req.method,
+        endpoint: endpoint(path, req.route?.path),
+        status,
+        durationMs,
+        peerIp,
+        clientIp,
+        responseBytes: usage?.responseBytes ?? (closed || length === undefined ? null : Number(length)),
+        failure:
+          usage?.failure ?? res.locals.failure ?? (closed ? 'connection_closed' : status === 404 ? 'unmatched' : null)
+      }
+      // Keep the storage schema independent of the sparse HTTP log.
+      function writeLog(fields: object) {
+        console.log(JSON.stringify(fields, (_, value) => value ?? undefined))
+      }
+      if (!usage || !key) return writeLog(common)
       const inputTokens = meter?.input ?? null
       const outputTokens = meter?.output ?? null
       const totalTokens =
@@ -80,7 +101,6 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
         else if (inputTokens !== null && output !== null)
           usage.cost = (inputTokens * inputRate + output * outputRate) / 1e6
       }
-      const length = res.getHeader('content-length')
       const details = {
         requestId,
         clientIp,
@@ -90,34 +110,28 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
         upstreamMs: usage?.upstreamMs ?? null,
         routing: usage?.routing ?? null,
         stream: usage?.stream ?? null,
-        failure:
-          usage?.failure ?? res.locals.failure ?? (closed ? 'connection_closed' : status === 404 ? 'unmatched' : null),
+        failure: common.failure,
         totalTokens,
         ...(usage?.cost != null ? usage.rates : {}),
         cachedTokens: meter?.cached ?? null,
         reasoningTokens: meter?.reasoning ?? null,
         audioSeconds: meter?.seconds ?? null,
-        responseBytes: usage?.responseBytes ?? (closed || length === undefined ? null : Number(length))
+        responseBytes: common.responseBytes
       }
-      console.log(
-        JSON.stringify({
-          event: 'request',
-          timestamp: new Date(started).toISOString(),
-          method: req.method,
-          endpoint: endpoint(path, req.route?.path),
-          status,
-          durationMs,
-          peerIp,
-          keyId: key?.id ?? null,
-          keyLabel: key?.username ?? null,
-          model: res.locals.model ?? null,
-          inputTokens,
-          outputTokens,
-          costUsd: usage?.cost ?? null,
-          ...details
-        })
+      writeLog(
+        usage.forwarded
+          ? {
+              ...common,
+              keyId: key.id,
+              keyLabel: key.username,
+              model: usage.model,
+              inputTokens,
+              outputTokens,
+              costUsd: usage.cost,
+              ...details
+            }
+          : common
       )
-      if (!usage || !key) return
       try {
         insert.run(
           key.id,

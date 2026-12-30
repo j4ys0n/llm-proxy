@@ -89,7 +89,6 @@ export function gateway(
       const key: Key = res.locals.key
       const model = req.body?.model
       if (typeof model !== 'string' || !model.trim() || model.length > 256) return res.sendStatus(400)
-      res.locals.model = model
       if (key.models.length && !key.models.includes(model)) {
         res.locals.failure = 'model_denied'
         return res.sendStatus(403)
@@ -126,6 +125,7 @@ export function gateway(
         const headers: Record<string, string> = { ...p.headers, 'X-Request-ID': res.locals.requestId }
         if (res.locals.audio) delete headers['Content-Type']
         const sent = performance.now()
+        info.forwarded = true
         const upstream = await fetch(url, {
           method: 'POST',
           headers,
