@@ -1,7 +1,9 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import './style.css'
-const tabs = ['Usage', 'API keys', 'Upstreams', 'Model routes', 'Endpoints']
+import Pricing from './Pricing.vue'
+const pricing = ref(null)
+const tabs = ['Usage', 'API keys', 'Upstreams', 'Model routes', 'Endpoints', 'Pricing']
 const endpoints = ref([])
 const scope = ref(0)
 function endpointEnabled(e) {
@@ -40,11 +42,12 @@ const totals = computed(() =>
       for (const k in t) t[k] += r[k] ?? 0
       return t
     },
-    { requests: 0, input: 0, output: 0, cost: 0, errors: 0, metered: 0, priced: 0 }
+    { requests: 0, tokens: 0, input: 0, output: 0, cost: 0, errors: 0, metered: 0, priced: 0 }
   )
 )
 const format = (n) => (n == null ? '—' : n.toLocaleString())
-const cost = (n) => (n == null ? '—' : '$' + n.toFixed(6))
+const cost = (n) =>
+  n == null ? '—' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 10 })
 const date = (n) => new Date(n).toLocaleString()
 function reset() {
   signed.value = false
@@ -59,6 +62,7 @@ function reset() {
   endpoints.value = []
   keys.value = []
   providers.value = []
+  pricing.value = null
   routes.value = []
   filter.value = ''
 }
@@ -86,6 +90,7 @@ async function load() {
   if (!providers.value.some((p) => p.id === scope.value)) scope.value = 0
   endpoints.value = await api('/api/endpoints')
   stats.value = await api('/api/analytics?days=' + days.value + '&id=' + filter.value)
+  if (tab.value === 5) pricing.value = await api('/api/pricing')
   if (!signed.value && !keys.value.length) tab.value = providers.value.length || location.pathname === '/keys' ? 1 : 2
   signed.value = true
 }
@@ -95,7 +100,10 @@ async function run(action) {
   error.value = ''
   notice.value = ''
   try {
-    if (action) await action()
+    if (action) {
+      const result = await action()
+      if (typeof result === 'string') notice.value = result
+    }
     if (action !== logout) await load()
   } catch (e) {
     error.value = e.message
@@ -197,6 +205,7 @@ function switchTo(i) {
     issued.value = ''
   }
   existing.value = ''
+  pricing.value = null
   tab.value = i
   error.value = ''
   notice.value = ''
@@ -245,6 +254,15 @@ function switchTo(i) {
         <h1>{{ tabs[tab] }}</h1>
         <button @click="run()" :disabled="busy">{{ busy ? 'Loading…' : 'Refresh' }}</button>
       </div>
+      <Pricing
+        v-if="tab === 5 && pricing"
+        :data="pricing"
+        :providers="providers"
+        :routes="routes"
+        :busy="busy"
+        :api="api"
+        :run="run"
+      />
       <section v-if="tab === 4">
         <div class="panel">
           <label
@@ -298,7 +316,7 @@ function switchTo(i) {
             v-for="[title, n] in [
               ['Requests', format(totals.requests)],
               ['Errors', format(totals.errors)],
-              ['Tokens', totals.metered ? format(totals.input + totals.output) : '—'],
+              ['Tokens', totals.metered ? format(totals.tokens) : '—'],
               ['Est. cost', totals.priced ? cost(totals.cost) : '—']
             ]"
             class="panel"
@@ -308,7 +326,7 @@ function switchTo(i) {
           </div>
         </div>
         <p>
-          Providers reported usage for {{ totals.metered }} of {{ totals.requests }} requests. Cost includes
+          Token counts available for {{ totals.metered }} of {{ totals.requests }} requests. Cost includes
           {{ totals.priced }} priced requests.
         </p>
         <h2>By key and model</h2>
@@ -377,7 +395,11 @@ function switchTo(i) {
                 <td>
                   <details v-if="r.details">
                     <summary>{{ r.details.upstream || 'Request' }} {{ r.details.upstreamStatus ?? '' }}</summary>
-                    <div>Request ID · {{ r.details.requestId }}</div>
+                    <div v-if="r.details.requestId">Request ID · {{ r.details.requestId }}</div>
+                    <div v-if="r.details.ratePerMillion != null">
+                      Rate · {{ cost(r.details.ratePerMillion) }} / 1M tokens
+                    </div>
+                    <div v-if="r.details.backfilledAt">Backfilled · {{ date(r.details.backfilledAt) }}</div>
                     <div v-if="r.details.failure">Failure · {{ r.details.failure }}</div>
                     <div v-if="r.details.routing">Server #{{ r.details.providerId }} · {{ r.details.routing }}</div>
                     <div v-if="r.details.upstreamMs != null">Upstream headers · {{ r.details.upstreamMs }} ms</div>
@@ -505,7 +527,10 @@ function switchTo(i) {
       <section v-if="tab === 3">
         <form class="panel" @submit.prevent="run(saveRoute)">
           <h2>Route a model</h2>
-          <p>Pin a model to a server to override discovery. Both USD rates are optional and apply to future traffic.</p>
+          <p>
+            Pin a model to a server to override discovery. Optional split rates apply only if no flat rate is set in
+            Pricing.
+          </p>
           <div class="grid">
             <label>Model ID<input required list="models" v-model.trim="route.model" /></label>
             <datalist id="models"><option v-for="m in providers.flatMap((p) => p.models)" :value="m" /></datalist>

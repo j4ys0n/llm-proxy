@@ -10,6 +10,7 @@ type Inference = {
   stream: boolean
   meter?: Meter
   cost?: number
+  ratePerMillion?: number | null
   providerId?: number
   upstream?: string
   upstreamStatus?: number
@@ -64,6 +65,16 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
       const status = closed ? (usage?.failure === 'upstream_stream' ? 502 : 499) : res.statusCode
       const inputTokens = meter?.input ?? null
       const outputTokens = meter?.output ?? null
+      const totalTokens =
+        meter?.total ??
+        (inputTokens !== null && outputTokens !== null
+          ? inputTokens + outputTokens
+          : path === '/v1/embeddings'
+            ? inputTokens
+            : null)
+      if (usage?.ratePerMillion != null && totalTokens !== null && status >= 200 && status < 300) {
+        usage.cost = (totalTokens * usage.ratePerMillion) / 1_000_000
+      }
       const length = res.getHeader('content-length')
       const details = {
         requestId,
@@ -76,8 +87,8 @@ export function registerAccess(app: Express, db: DatabaseSync, env: NodeJS.Proce
         stream: usage?.stream ?? null,
         failure:
           usage?.failure ?? res.locals.failure ?? (closed ? 'connection_closed' : status === 404 ? 'unmatched' : null),
-        totalTokens:
-          meter?.total ?? (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null),
+        totalTokens,
+        ratePerMillion: usage?.cost != null ? (usage.ratePerMillion ?? null) : null,
         cachedTokens: meter?.cached ?? null,
         reasoningTokens: meter?.reasoning ?? null,
         audioSeconds: meter?.seconds ?? null,

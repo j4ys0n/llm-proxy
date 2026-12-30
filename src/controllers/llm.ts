@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { Key, lookup } from '../store'
 import { inference } from '../access'
+import { rateFor } from '../pricing'
 import { Meter } from '../usage'
 
 import { catalog, endpointPolicy, parseInference } from '../endpoints'
@@ -100,6 +101,8 @@ export function gateway(
       res.once('close', () => abort.abort())
       try {
         const route = db.prepare('SELECT * FROM routes WHERE model=?').get(model)
+        // Freeze the price before waiting for the provider, even for long streams.
+        info.ratePerMillion = rateFor(db, model)
         const active = providers.filter((p) => p.enabled)
         const p = route
           ? active.find((p) => p.base === route.provider)
@@ -155,6 +158,7 @@ export function gateway(
             }
             meter.consume()
             if (
+              info.ratePerMillion === null &&
               route &&
               typeof route.input === 'number' &&
               typeof route.output === 'number' &&

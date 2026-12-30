@@ -1,4 +1,5 @@
 import express from 'express'
+import { pricing } from './pricing'
 import { registerAccess } from './access'
 import path from 'node:path'
 import cookieParser from 'cookie-parser'
@@ -29,6 +30,7 @@ export function createApp(env: NodeJS.ProcessEnv) {
   app.get('/', (_, res) => res.send('LLM Proxy'))
   app.get(['/admin', '/keys'], (_, res) => res.sendFile(path.join(__dirname, 'static', 'index.html')))
   const admin = registerAdmin(app, env, db)
+  pricing(app, db, admin)
   app.post('/api/keys/import', admin, (req, res) => {
     try {
       const id = addKeyHash(db, req.body.hash, req.body)

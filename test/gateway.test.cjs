@@ -568,3 +568,90 @@ test('upgrade keeps existing requests readable and migrates only once', (t) => {
   assert.equal(result.recent[0].details, null)
   migrated.close()
 })
+
+test('flat rates survive removal and preserve historical costs, including zero, across all keys', async (t) => {
+  const dir = temp(t)
+  const origin = await listen(
+    t,
+    createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json')
+      if (req.method === 'GET') return res.end('{"data":[{"id":"alpha"}]}')
+      res.end('{"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}')
+    })
+  )
+  const env = { DATA_DIR: dir, AUTH_USERNAME: 'owner', AUTH_PASSWORD: 'testing-price', TARGET_URLS: origin }
+  const { app, db, refresh } = createApp(env)
+  t.after(() => db.close())
+  const base = await listen(t, createServer(app))
+  await refresh()
+  const headers = { 'X-Gateway-Admin': '1', 'Content-Type': 'application/json' }
+  const post = (path, body) => fetch(base + path, { headers, method: 'POST', body: JSON.stringify(body) })
+  assert.equal((await post('/api/pricing/save', { rows: [] })).status, 401)
+  const login = await post('/auth/login', { username: 'owner', password: env.AUTH_PASSWORD })
+  headers.cookie = login.headers.get('set-cookie').split(';')[0]
+  const get = async (path) => (await fetch(base + path, { headers })).json()
+  const key = generateKey()
+  const id = addKey(db, key, { username: 'one' })
+  const other = addKey(db, generateKey(), { username: 'two' })
+  const infer = async () => {
+    const r = await fetch(base + '/v1/chat/completions', {
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+      body: '{"model":"alpha"}',
+      method: 'POST'
+    })
+    assert.equal(r.status, 200)
+    await r.json()
+  }
+  const save = (rate, previous) => post('/api/pricing/save', { rows: [{ model: 'alpha', rate, previous }] })
+  const backfill = (rate, pending, tokens) =>
+    post('/api/pricing/backfill', { rows: [{ model: 'alpha', rate, pending, tokens }] })
+  const costs = () =>
+    db
+      .prepare('SELECT cost FROM usage ORDER BY rowid')
+      .all()
+      .map((r) => r.cost)
+  await infer()
+  const seed = db.prepare(
+    "INSERT INTO usage(keyId,model,started,status,input,output,cost,details,endpoint) VALUES (?,'alpha',?,?,?,?,?,?,?)"
+  )
+  seed.run(other, 1, 200, 5, 0, null, null, '/v1/systemone')
+  seed.run(other, 2, 200, null, null, null, '{"totalTokens":20,"requestId":"kept"}', '/v1/completions')
+  seed.run(other, 3, 200, null, null, null, '{"audioSeconds":4}', '/v1/audio/transcriptions')
+  seed.run(other, 4, 500, 10, 1, null, null, '/v1/completions')
+  seed.run(other, 5, 200, 4, 6, 0, null, '/v1/completions')
+  seed.run(other, 6, 200, 3, null, null, null, '/v1/embeddings')
+  seed.run(other, 7, 200, 5, 0, 0.005, null, '/v1/systemone')
+  assert.equal((await save(-1, null)).status, 400)
+  assert.equal((await save(0.5, null)).status, 200)
+  assert.deepEqual(costs(), [null, null, null, null, null, 0, null, 0.005])
+  const stats = await get('/api/pricing')
+  assert.deepEqual(stats.history, [{ model: 'alpha', requests: 8, pending: 4, tokens: 38, unmetered: 1 }])
+  assert.equal((await backfill(1, 4, 38)).status, 409)
+  assert.equal((await backfill(0.5, 3, 35)).status, 409)
+  assert.equal((await (await backfill(0.5, 4, 38)).json()).changes, 4)
+  const prior = [0.000005, 0.0000025, 0.00001, null, null, 0, 0.0000015, 0.005]
+  assert.deepEqual(costs(), prior)
+  const info = JSON.parse(db.prepare('SELECT details FROM usage WHERE started=2').get().details)
+  assert.equal(info.requestId, 'kept')
+  assert.equal(info.ratePerMillion, 0.5)
+  assert.ok(info.backfilledAt)
+  assert.equal((await save(2, 0.5)).status, 200)
+  assert.equal((await save(8, 0.5)).status, 409)
+  await infer()
+  assert.equal((await (await backfill(2, 0, 0)).json()).changes, 0)
+  assert.deepEqual(costs(), [...prior, 0.00002])
+  assert.equal((await save(0, 2)).status, 200)
+  await infer()
+  assert.equal((await save(null, 0)).status, 200)
+  await infer()
+  await fetch(base + '/api/providers/1', { method: 'DELETE', headers })
+  assert.equal((await get('/api/providers')).providers.length, 0)
+  assert.equal((await get('/api/pricing')).history[0].pending, 1)
+  await save(3, null)
+  assert.equal((await backfill(3, 1, 10)).status, 200)
+  assert.deepEqual(costs(), [...prior, 0.00002, 0, 0.00003])
+  const again = openStore(dir)
+  assert.equal(require('../dist/pricing').rateFor(again, 'alpha'), 3)
+  assert.equal(require('../dist/store').report(again, 1, id).summary[0].priced, 4)
+  again.close()
+})
