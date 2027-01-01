@@ -745,3 +745,87 @@ test('1.10.0 single prices and prior route rates migrate once without repricing 
   assert.equal(rateFor(reopened, 'split'), null)
   reopened.close()
 })
+
+test('repricing requires a fresh session-bound preview, respects dates and preserves original charges', async (t) => {
+  const { app, db } = createApp({ DATA_DIR: temp(t), AUTH_USERNAME: 'owner', AUTH_PASSWORD: 'reprice-test-pass' })
+  t.after(() => db.close())
+  const base = await listen(t, createServer(app))
+  const post = (path, body, cookie = '') =>
+    fetch(base + path, {
+      method: 'POST',
+      headers: { 'X-Gateway-Admin': '1', 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify(body)
+    })
+  const login = async () =>
+    (await post('/auth/login', { username: 'owner', password: 'reprice-test-pass' })).headers
+      .get('set-cookie')
+      .split(';')[0]
+  const session = await login()
+  const scope = { models: ['2b', '35b'], from: 100, until: 200 }
+  const url = '/api/pricing/reprice/'
+  const preview = async () => (await post(url + 'preview', scope, session)).json()
+  const confirm = (token, cookie = session) => post(url + 'confirm', { token }, cookie)
+  const key = addKey(db, generateKey(), { username: 'test' })
+  const revoked = addKey(db, generateKey(), { username: 'revoked' })
+  db.prepare('UPDATE keys SET revoked=1 WHERE id=?').run(revoked)
+  db.exec("INSERT INTO model_prices VALUES ('2b',0.05,0),('35b',0.10,0),('other',5,5)")
+  const add = db.prepare(
+    "INSERT INTO usage(keyId,model,started,status,input,output,cost,details,endpoint) VALUES (?,?,?,?,?,?,?,?,'/v1/systemone')"
+  )
+  const details = JSON.stringify({ requestId: 'abc', inputRate: 0.05, outputRate: 0.15, backfilledAt: 90 })
+  add.run(key, '2b', 100, 200, 168, 1, 0.00000855, details)
+  add.run(revoked, '35b', 199, 200, 131, 0, 0.00003275, null)
+  add.run(key, '2b', 130, 200, 100, 2, 0, null)
+  add.run(key, '2b', 120, 200, 100, 2, null, null)
+  add.run(key, '2b', 121, 500, 100, 2, 1, null)
+  add.run(key, '2b', 99, 200, 100, 2, 1, null)
+  add.run(key, '2b', 200, 200, 100, 2, 1, null)
+  add.run(key, 'other', 150, 200, 100, 2, 1, null)
+  add.run(key, '2b', 150, 200, null, null, 1, '{"totalTokens":10}')
+  const history = () => db.prepare('SELECT * FROM usage ORDER BY rowid').all()
+  const original = history()
+  assert.equal((await post(url + 'preview', scope)).status, 401)
+  assert.equal((await post(url + 'preview', { ...scope, until: 100 }, session)).status, 400)
+  assert.equal((await post(url + 'preview', { models: [] }, session)).status, 400)
+  assert.equal((await confirm('bad')).status, 409)
+  const first = await preview()
+  assert.deepEqual(
+    first.rows.map((r) => [r.model, r.changes]),
+    [
+      ['2b', 2],
+      ['35b', 1]
+    ]
+  )
+  assert.equal(first.rows[1].before, 0.00003275)
+  assert.equal(first.rows[1].after, (131 * 0.1) / 1e6)
+  assert.deepEqual(original, history())
+  assert.equal((await confirm(first.token, await login())).status, 409)
+  db.exec("UPDATE model_prices SET inputRate=0.25 WHERE model='35b'")
+  assert.equal((await confirm(first.token)).status, 409)
+  assert.deepEqual(original, history())
+  db.exec("UPDATE model_prices SET inputRate=0.10 WHERE model='35b'")
+  const second = await preview()
+  add.run(key, '2b', 180, 200, 8, 2, 0.99, null)
+  assert.equal((await (await confirm(second.token)).json()).changes, 3)
+  assert.equal((await confirm(second.token)).status, 409)
+  const updated = history()
+  assert.deepEqual(
+    updated.slice(0, 3).map((r) => r.cost),
+    [(168 * 0.05) / 1e6, (131 * 0.1) / 1e6, 0.000005]
+  )
+  assert.deepEqual(updated.slice(3, 9), original.slice(3))
+  assert.equal(updated[9].cost, 0.99)
+  const meta = JSON.parse(updated[0].details)
+  assert.equal(meta.outputRate, 0)
+  assert.equal(meta.requestId, 'abc')
+  assert.equal(meta.backfilledAt, 90)
+  assert.ok(meta.repricedAt)
+  assert.deepEqual(meta.originalPricing, { cost: 0.00000855, inputRate: 0.05, outputRate: 0.15 })
+  assert.equal((await preview()).rows[0].changes, 1)
+  db.exec("UPDATE model_prices SET inputRate=0 WHERE model='2b'")
+  const last = await preview()
+  assert.equal((await confirm(last.token)).status, 200)
+  assert.equal(history()[0].cost, 0)
+  assert.deepEqual(JSON.parse(history()[0].details).originalPricing, meta.originalPricing)
+  assert.ok((await preview()).rows.every((r) => r.changes === 0))
+})

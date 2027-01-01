@@ -401,6 +401,14 @@ function switchTo(i) {
                     <div v-else-if="r.details.ratePerMillion != null">
                       Rate · {{ cost(r.details.ratePerMillion) }} / 1M tokens
                     </div>
+                    <div v-if="r.details.repricedAt">Repriced · {{ date(r.details.repricedAt) }}</div>
+                    <div v-if="r.details.originalPricing">
+                      Original cost · {{ cost(r.details.originalPricing.cost) }}
+                      <span v-if="r.details.originalPricing.inputRate != null">
+                        · Input {{ cost(r.details.originalPricing.inputRate) }} · Output
+                        {{ cost(r.details.originalPricing.outputRate) }} per 1M</span
+                      >
+                    </div>
                     <div v-if="r.details.backfilledAt">Backfilled · {{ date(r.details.backfilledAt) }}</div>
                     <div v-if="r.details.failure">Failure · {{ r.details.failure }}</div>
                     <div v-if="r.details.routing">Server #{{ r.details.providerId }} · {{ r.details.routing }}</div>

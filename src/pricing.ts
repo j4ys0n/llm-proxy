@@ -1,3 +1,4 @@
+import { registerRepricing } from './reprice'
 import { DatabaseSync } from 'node:sqlite'
 import { Express, RequestHandler } from 'express'
 
@@ -21,6 +22,7 @@ function validPair(r: Rates) {
 }
 
 export function pricing(app: Express, db: DatabaseSync, admin: RequestHandler) {
+  registerRepricing(app, db, admin, amount)
   // A total alone is sufficient only when both rates are the same.
   const summary = `SELECT usage.model, count(*) requests,
     count(CASE WHEN ${eligible} THEN billable END) pending,
