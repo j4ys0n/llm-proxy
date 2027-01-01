@@ -1,4 +1,5 @@
 <script setup>
+import Reprice from './Reprice.vue'
 import { computed, ref, watch } from 'vue'
 
 const props = defineProps({
@@ -109,7 +110,7 @@ function backfill() {
     <h2>USD per million tokens</h2>
     <p>
       Set input and output rates separately. Use 0 for free tokens or clear both fields to remove pricing. Saving
-      affects future requests only.
+      affects future requests only. Save rates first to preview historical repricing below.
     </p>
     <form class="filters" @submit.prevent="add">
       <input
@@ -199,6 +200,14 @@ function backfill() {
     <button class="primary" :disabled="busy || !!drafts.size" @click="backfill">Confirm backfill</button>
     <button :disabled="busy" @click="preview = null">Cancel</button>
   </section>
+  <Reprice
+    v-if="!preview && !drafts.size && data.prices.length"
+    :models="rows.filter((r) => r.inputRate !== null)"
+    :api="api"
+    :busy="busy"
+    :run="run"
+    :dollars="dollars"
+  />
 </template>
 <style scoped>
 .scroll {

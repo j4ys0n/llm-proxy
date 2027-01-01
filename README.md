@@ -1,10 +1,10 @@
-# LLM Proxy 1.10
+# LLM Proxy 1.11
 
 A single-instance OpenAI-compatible gateway with a Vue admin console. The gateway serves selected inference routes with bearer authentication. POST requests require a model. The console at `/admin` manages inference keys, upstreams, routing and usage.
 
 ## Older Docker hosts with an external reverse proxy
 
-If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.10.2-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
+If Node aborts during thread creation on Bookworm, try `ghcr.io/j4ys0n/llm-proxy:1.11.0-bullseye`. Keep your existing port, environment and data mounts. This compatibility image uses Node 24 with Bullseye glibc and omits Nginx and Certbot. Keep `START_NGINX=false` and terminate TLS at the external proxy. Debian [ended Bullseye LTS](https://www.debian.org/releases/bullseye/) in August 2026. Use the standard image when possible. A host PID or memory limit can still prevent startup on either base.
 
 ## Model pricing
 
@@ -12,7 +12,11 @@ Open **Pricing** and set separate input and output rates in USD per million toke
 
 **Save rates** affects future requests. The gateway captures rates before contacting the upstream. Removing a route or server leaves the saved rates and historical costs intact.
 
-**Backfill** previews one model. **Backfill all eligible** previews every model with saved rates. Confirm to fill only missing costs for successful requests across all dates and keys. Previously priced requests, including zero-cost requests, never change. See **Usage → Latest requests → Details** for the applied rates and backfill date.
+**Backfill** previews one model. **Backfill all eligible** previews every model with saved rates. Confirm to fill only missing costs for successful requests across all dates and keys. Backfill leaves all previously priced requests, including zero-cost requests, untouched. See **Usage → Latest requests → Details** for the applied rates and backfill date.
+
+**Reprice historical usage** is a separate, explicit correction for requests with a stored cost, including zero. Save the new rates, select one or more models in Pricing, optionally specify inclusive local dates, and choose **Preview repricing**. Blank dates include all history. The preview covers all keys, including revoked ones. It excludes failed requests, missing costs and requests without enough token data. To charge for input alone, save an output rate of zero.
+
+Review the per-model and combined amounts, then choose **Confirm repricing**. The server applies the changes together, excluding requests added after the preview. A preview expires after ten minutes, another preview in that session, or a restart. Changed rates or totals require a fresh preview. Request details keep the first recorded price and cost when available, plus the latest repricing time. The dashboard uses the corrected values. Previously emitted Docker logs do not change.
 
 The estimate is `(input tokens × input rate + output tokens × output rate) / 1,000,000`. When rates match, a provider total is sufficient. Embedding requests can use input alone. Duration-only audio stays unpriced.
 
@@ -54,7 +58,7 @@ Use [gateway.conf.example](gateway.conf.example) with the bundled Nginx. Replace
 
 ## Upgrade from 1.5.4
 
-1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.10.2`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
+1. Keep your existing mounts, including `.env` and `./data:/app/data`. Set the image to `ghcr.io/j4ys0n/llm-proxy:1.11.0`. Restrict the host mapping for port 8080 to `127.0.0.1:8080:8080`.
 2. Use the Nginx config above with your existing TLS paths and trusted admin network. Run `docker compose up -d llmp`.
 3. Open `https://your-host/admin`. Sign in with the credentials in the mounted file. If they are missing, short or the old default, enter the one-time code from the container logs and create an administrator. This code expires after 30 minutes or a restart. Restrict access to the logs. A UI-created administrator persists in SQLite and takes precedence over the environment.
 4. Choose **API keys → Import existing key** and paste your client key. The browser sends only its hash. Existing clients receive 401 until import. Test an inference call and check Usage. No JWT signing secret is needed.
